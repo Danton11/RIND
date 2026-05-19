@@ -8,16 +8,21 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
 use thiserror::Error;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tracing::{error, info};
-use warp::Filter;
 
+use crate::health;
 use crate::metrics::{self, MetricsRegistry};
 use crate::server;
 use crate::storage::{LmdbStore, StorageError};
@@ -70,12 +75,9 @@ pub struct Instance {
     pub api_addr: SocketAddr,
     pub metrics_registry: Arc<RwLock<MetricsRegistry>>,
     pub store: Arc<LmdbStore>,
+    pub ready: Arc<std::sync::atomic::AtomicBool>,
     pub dns_task: JoinHandle<()>,
     pub api_task: JoinHandle<()>,
-    /// Readiness gate read by `/health`. Standalone instances start ready;
-    /// kubernetes-mode instances flip this to `true` after the watcher's
-    /// initial sync. Exposed so tests can flip it directly.
-    pub ready: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Error)]
@@ -95,12 +97,6 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
 
     let metrics_registry = Arc::new(RwLock::new(MetricsRegistry::new()?));
 
-    // /health gates traffic on initial readiness. Standalone is ready as soon
-    // as LMDB is open; kubernetes mode flips this true after the watcher's
-    // first full sync, so fresh pods don't serve NXDOMAIN before the cache is
-    // populated.
-    let ready = Arc::new(AtomicBool::new(matches!(cfg.mode, RindMode::Standalone)));
-
     // Seed active_records gauge so dashboards don't start at zero on restart.
     {
         let count = store.record_count()?;
@@ -117,28 +113,14 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
     let dns_addr = dns_socket.local_addr()?;
     std::env::set_var("SERVER_ID", &cfg.server_id);
 
-    // In kubernetes mode, build a single kube::Client up front and share it
-    // with both the REST write shim and the CRD watcher (cloning is cheap —
-    // the client is `Arc` internally).
-    #[cfg(feature = "kubernetes")]
-    let kube_client = if matches!(cfg.mode, RindMode::Kubernetes { .. }) {
-        Some(
-            kube::Client::try_default()
-                .await
-                .expect("Failed to create kube client — is KUBECONFIG set or running in-cluster?"),
-        )
-    } else {
-        None
-    };
-
-    // Build REST routes. Handlers live in this module — they're the thin
-    // glue between warp filters and the async fns in `update`.
+    // Build the write backend.
     #[cfg(feature = "kubernetes")]
     let write_backend = if let RindMode::Kubernetes { ref namespace } = cfg.mode {
+        let client = kube::Client::try_default()
+            .await
+            .expect("Failed to create kube client for write shim");
         WriteBackend::Kubernetes(Arc::new(crate::crd::KubeWriteClient::new(
-            kube_client
-                .clone()
-                .expect("kube_client must exist in Kubernetes mode"),
+            client,
             namespace,
             Arc::clone(&store),
         )))
@@ -148,15 +130,26 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
     #[cfg(not(feature = "kubernetes"))]
     let write_backend = WriteBackend::Local;
 
-    let api_routes = build_api_routes(
-        Arc::clone(&store),
-        Arc::clone(&metrics_registry),
-        write_backend,
-        Arc::clone(&ready),
-    );
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let last_sync_timestamp = Arc::new(std::sync::atomic::AtomicI64::new(0));
 
-    let (api_addr, api_fut) = warp::serve(api_routes).bind_ephemeral(cfg.api_bind);
-    let api_task = tokio::spawn(api_fut);
+    let app_state = AppState {
+        store: Arc::clone(&store),
+        metrics_registry: Arc::clone(&metrics_registry),
+        write_backend,
+        ready: Arc::clone(&ready),
+        last_sync_timestamp: Arc::clone(&last_sync_timestamp),
+    };
+
+    let app = build_router(app_state);
+
+    let listener = TcpListener::bind(cfg.api_bind).await?;
+    let api_addr = listener.local_addr()?;
+    let api_task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            error!("API server error: {}", e);
+        }
+    });
     info!("API server listening on {}", api_addr);
 
     // Optional Prometheus endpoint — skipped in tests.
@@ -175,12 +168,12 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
     if let RindMode::Kubernetes { ref namespace } = cfg.mode {
         let watcher = crate::watcher::CrdWatcher::new(
             Arc::clone(&store),
-            kube_client
-                .clone()
-                .expect("kube_client must exist in Kubernetes mode"),
+            kube::Client::try_default()
+                .await
+                .expect("Failed to create kube client — is KUBECONFIG set or running in-cluster?"),
             namespace.clone(),
             Arc::clone(&metrics_registry),
-            Arc::clone(&ready),
+            Arc::clone(&last_sync_timestamp),
         )
         .expect("Failed to create CRD watcher");
 
@@ -191,11 +184,7 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
 
         tokio::spawn(async move {
             if let Err(e) = watcher.run().await {
-                error!(
-                    "CRD watcher exited, killing process so kubelet restarts the pod: {}",
-                    e
-                );
-                std::process::exit(1);
+                error!("CRD watcher error: {}", e);
             }
         });
         info!(namespace = %namespace, "CRD watcher spawned");
@@ -218,19 +207,26 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
         api_addr,
         metrics_registry,
         store,
+        ready,
         dns_task,
         api_task,
-        ready,
     })
 }
 
-// ---------- REST handler glue ----------------------------------------------
-//
-// These are 1:1 with the functions in `update`, wrapping them in warp-shaped
-// error mapping + metrics bookkeeping. Kept private to this module.
+#[derive(Clone)]
+struct AppState {
+    store: Arc<LmdbStore>,
+    metrics_registry: Arc<RwLock<MetricsRegistry>>,
+    write_backend: WriteBackend,
+    ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Unix timestamp of the watcher's most recent successful full sync, 0
+    /// until the first sync completes. Standalone instances leave this at 0
+    /// (/readyz treats absence-of-watcher as healthy). Kubernetes-mode pods
+    /// have the CRD watcher write this directly so /readyz can read it in
+    /// O(1) instead of scraping the Prometheus text format.
+    last_sync_timestamp: Arc<std::sync::atomic::AtomicI64>,
+}
 
-/// Write backend passed to mutation handlers. In standalone mode, writes go
-/// directly to LMDB. In kubernetes mode, writes proxy to the K8s API.
 #[derive(Clone)]
 enum WriteBackend {
     Local,
@@ -238,108 +234,281 @@ enum WriteBackend {
     Kubernetes(Arc<crate::crd::KubeWriteClient>),
 }
 
-fn build_api_routes(
-    store: Arc<LmdbStore>,
-    metrics_registry: Arc<RwLock<MetricsRegistry>>,
-    write_backend: WriteBackend,
-    ready: Arc<AtomicBool>,
-) -> warp::filters::BoxedFilter<(Box<dyn warp::Reply>,)> {
-    let store_filter = {
-        let s = Arc::clone(&store);
-        warp::any().map(move || Arc::clone(&s))
+fn build_router(state: AppState) -> Router {
+    // /livez and /healthz both expose the same minimal "process alive"
+    // check today — startup and liveness probes have different *probe
+    // semantics* but the same predicate. Route both at the shared handler;
+    // split into two functions only when the checks diverge.
+    Router::new()
+        .route("/livez", get(liveness_handler))
+        .route("/healthz", get(liveness_handler))
+        .route("/readyz", get(readyz_handler))
+        .route(
+            "/records",
+            get(list_records_handler).post(create_record_handler),
+        )
+        .route(
+            "/records/{id}",
+            get(get_record_handler)
+                .put(update_record_handler)
+                .delete(delete_record_handler),
+        )
+        .with_state(state)
+}
+
+async fn liveness_handler() -> impl IntoResponse {
+    let resp = health::check_liveness();
+    let status = if resp.is_healthy() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     };
-    let metrics_filter = {
-        let m = Arc::clone(&metrics_registry);
-        warp::any().map(move || Arc::clone(&m))
+    (status, Json(resp))
+}
+
+async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let resp =
+        health::check_readiness(&state.store, &state.last_sync_timestamp, &state.ready).await;
+    let status = if resp.is_healthy() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     };
-    let backend_filter = {
-        let b = write_backend;
-        warp::any().map(move || b.clone())
+    (status, Json(resp))
+}
+
+#[tracing::instrument(name = "GET /records/{id}", skip(state), fields(record_id = %id))]
+async fn get_record_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let start = Instant::now();
+
+    match update::get_record(state.store, &id, Some(state.metrics_registry.clone())).await {
+        Ok(record) => {
+            record_api_metrics("/records/{id}", "GET", 200, start, &state.metrics_registry).await;
+            (StatusCode::OK, Json(update::ApiResponse::success(record))).into_response()
+        }
+        Err(e) => {
+            let code = status_for(e.to_status_code());
+            record_api_metrics(
+                "/records/{id}",
+                "GET",
+                code.as_u16(),
+                start,
+                &state.metrics_registry,
+            )
+            .await;
+            (
+                code,
+                Json(update::ApiResponse::<update::DnsRecord>::error(
+                    e.to_string(),
+                )),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[tracing::instrument(name = "POST /records", skip(state, create_request))]
+async fn create_record_handler(
+    State(state): State<AppState>,
+    Json(create_request): Json<update::CreateRecordRequest>,
+) -> impl IntoResponse {
+    let start = Instant::now();
+
+    let result = match state.write_backend {
+        WriteBackend::Local => update::create_record_from_request(
+            state.store,
+            create_request,
+            Some(state.metrics_registry.clone()),
+        )
+        .await
+        .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
+        #[cfg(feature = "kubernetes")]
+        WriteBackend::Kubernetes(ref client) => client
+            .create(&create_request)
+            .await
+            .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
     };
 
-    let health_route = {
-        let r = Arc::clone(&ready);
-        warp::path("health")
-            .and(warp::path::end())
-            .and(warp::get())
-            .map(move || {
-                let body = warp::reply::json(&serde_json::json!({
-                    "ready": r.load(Ordering::Relaxed),
-                }));
-                let status = if r.load(Ordering::Relaxed) {
-                    warp::http::StatusCode::OK
-                } else {
-                    warp::http::StatusCode::SERVICE_UNAVAILABLE
-                };
-                Box::new(warp::reply::with_status(body, status)) as Box<dyn warp::Reply>
-            })
+    match result {
+        Ok(record) => {
+            record_api_metrics("/records", "POST", 201, start, &state.metrics_registry).await;
+            (
+                StatusCode::CREATED,
+                Json(update::ApiResponse::success(record)),
+            )
+                .into_response()
+        }
+        Err((code, e)) => {
+            record_api_metrics(
+                "/records",
+                "POST",
+                code.as_u16(),
+                start,
+                &state.metrics_registry,
+            )
+            .await;
+            (
+                code,
+                Json(update::ApiResponse::<update::DnsRecord>::error(e)),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[tracing::instrument(name = "GET /records", skip(state, query_params))]
+async fn list_records_handler(
+    State(state): State<AppState>,
+    Query(query_params): Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    let start = Instant::now();
+
+    let page = query_params
+        .get("page")
+        .and_then(|p| p.parse::<usize>().ok())
+        .unwrap_or(1);
+    let per_page = query_params
+        .get("per_page")
+        .and_then(|p| p.parse::<usize>().ok())
+        .unwrap_or(50);
+
+    match update::list_records(
+        state.store,
+        page,
+        per_page,
+        Some(state.metrics_registry.clone()),
+    )
+    .await
+    {
+        Ok(list) => {
+            record_api_metrics("/records", "GET", 200, start, &state.metrics_registry).await;
+            (StatusCode::OK, Json(update::ApiResponse::success(list))).into_response()
+        }
+        Err(e) => {
+            let code = status_for(e.to_status_code());
+            record_api_metrics(
+                "/records",
+                "GET",
+                code.as_u16(),
+                start,
+                &state.metrics_registry,
+            )
+            .await;
+            (
+                code,
+                Json(update::ApiResponse::<update::RecordListResponse>::error(
+                    e.to_string(),
+                )),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[tracing::instrument(name = "PUT /records/{id}", skip(state, update_request), fields(record_id = %id))]
+async fn update_record_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(update_request): Json<update::UpdateRecordRequest>,
+) -> impl IntoResponse {
+    let start = Instant::now();
+
+    let result = match state.write_backend {
+        WriteBackend::Local => update::update_record(
+            state.store,
+            &id,
+            update_request,
+            Some(state.metrics_registry.clone()),
+        )
+        .await
+        .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
+        #[cfg(feature = "kubernetes")]
+        WriteBackend::Kubernetes(ref client) => client
+            .update(&id, &update_request)
+            .await
+            .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
     };
 
-    let get_record_route = warp::path("records")
-        .and(warp::path::param::<String>())
-        .and(warp::path::end())
-        .and(warp::get())
-        .and(store_filter.clone())
-        .and(metrics_filter.clone())
-        .and_then(get_record_handler);
+    match result {
+        Ok(record) => {
+            record_api_metrics("/records/{id}", "PUT", 200, start, &state.metrics_registry).await;
+            (StatusCode::OK, Json(update::ApiResponse::success(record))).into_response()
+        }
+        Err((code, e)) => {
+            record_api_metrics(
+                "/records/{id}",
+                "PUT",
+                code.as_u16(),
+                start,
+                &state.metrics_registry,
+            )
+            .await;
+            (
+                code,
+                Json(update::ApiResponse::<update::DnsRecord>::error(e)),
+            )
+                .into_response()
+        }
+    }
+}
 
-    let update_record_route = warp::path("records")
-        .and(warp::path::param::<String>())
-        .and(warp::path::end())
-        .and(warp::put())
-        .and(warp::body::json())
-        .and(store_filter.clone())
-        .and(metrics_filter.clone())
-        .and(backend_filter.clone())
-        .and_then(update_record_handler);
+#[tracing::instrument(name = "DELETE /records/{id}", skip(state), fields(record_id = %id))]
+async fn delete_record_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let start = Instant::now();
 
-    let delete_record_route = warp::path("records")
-        .and(warp::path::param::<String>())
-        .and(warp::path::end())
-        .and(warp::delete())
-        .and(store_filter.clone())
-        .and(metrics_filter.clone())
-        .and(backend_filter.clone())
-        .and_then(delete_record_handler);
+    let result = match state.write_backend {
+        WriteBackend::Local => {
+            update::delete_record(state.store, &id, Some(state.metrics_registry.clone()))
+                .await
+                .map_err(|e| (status_for(e.to_status_code()), e.to_string()))
+        }
+        #[cfg(feature = "kubernetes")]
+        WriteBackend::Kubernetes(ref client) => client
+            .delete(&id)
+            .await
+            .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
+    };
 
-    let list_records_route = warp::path("records")
-        .and(warp::path::end())
-        .and(warp::get())
-        .and(warp::query::<std::collections::HashMap<String, String>>())
-        .and(store_filter.clone())
-        .and(metrics_filter.clone())
-        .and_then(list_records_handler);
-
-    let create_record_route = warp::path("records")
-        .and(warp::path::end())
-        .and(warp::post())
-        .and(warp::body::json())
-        .and(store_filter)
-        .and(metrics_filter)
-        .and(backend_filter)
-        .and_then(create_record_handler);
-
-    health_route
-        .or(get_record_route)
-        .unify()
-        .or(update_record_route)
-        .unify()
-        .or(delete_record_route)
-        .unify()
-        .or(list_records_route)
-        .unify()
-        .or(create_record_route)
-        .unify()
-        .boxed()
+    match result {
+        Ok(()) => {
+            record_api_metrics(
+                "/records/{id}",
+                "DELETE",
+                204,
+                start,
+                &state.metrics_registry,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err((code, e)) => {
+            record_api_metrics(
+                "/records/{id}",
+                "DELETE",
+                code.as_u16(),
+                start,
+                &state.metrics_registry,
+            )
+            .await;
+            (code, Json(update::ApiResponse::<()>::error(e))).into_response()
+        }
+    }
 }
 
 async fn record_api_metrics(
     endpoint: &str,
     method: &str,
     status_code: u16,
-    duration: f64,
+    start: Instant,
     metrics_registry: &Arc<RwLock<MetricsRegistry>>,
 ) {
+    let duration = start.elapsed().as_secs_f64();
     let registry = metrics_registry.read().await;
     let status_str = status_code.to_string();
     registry
@@ -362,277 +531,12 @@ async fn record_api_metrics(
     }
 }
 
-fn status_for(code: u16) -> warp::http::StatusCode {
+fn status_for(code: u16) -> StatusCode {
     match code {
-        404 => warp::http::StatusCode::NOT_FOUND,
-        400 => warp::http::StatusCode::BAD_REQUEST,
-        409 => warp::http::StatusCode::CONFLICT,
-        500 => warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-        _ => warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+        400 => StatusCode::BAD_REQUEST,
+        404 => StatusCode::NOT_FOUND,
+        409 => StatusCode::CONFLICT,
+        500 => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
-}
-
-async fn get_record_handler(
-    id: String,
-    store: Arc<LmdbStore>,
-    metrics_registry: Arc<RwLock<MetricsRegistry>>,
-) -> Result<Box<dyn warp::Reply>, warp::Rejection> {
-    let start = std::time::Instant::now();
-    let (endpoint, method) = ("/records/{id}", "GET");
-
-    let reply: Box<dyn warp::Reply> =
-        match update::get_record(store, &id, Some(metrics_registry.clone())).await {
-            Ok(record) => {
-                record_api_metrics(
-                    endpoint,
-                    method,
-                    200,
-                    start.elapsed().as_secs_f64(),
-                    &metrics_registry,
-                )
-                .await;
-                Box::new(warp::reply::with_status(
-                    warp::reply::json(&update::ApiResponse::success(record)),
-                    warp::http::StatusCode::OK,
-                ))
-            }
-            Err(e) => {
-                let code = status_for(e.to_status_code());
-                record_api_metrics(
-                    endpoint,
-                    method,
-                    code.as_u16(),
-                    start.elapsed().as_secs_f64(),
-                    &metrics_registry,
-                )
-                .await;
-                Box::new(warp::reply::with_status(
-                    warp::reply::json(&update::ApiResponse::<update::DnsRecord>::error(
-                        e.to_string(),
-                    )),
-                    code,
-                ))
-            }
-        };
-    Ok(reply)
-}
-
-async fn update_record_handler(
-    id: String,
-    update_request: update::UpdateRecordRequest,
-    store: Arc<LmdbStore>,
-    metrics_registry: Arc<RwLock<MetricsRegistry>>,
-    backend: WriteBackend,
-) -> Result<Box<dyn warp::Reply>, warp::Rejection> {
-    let start = std::time::Instant::now();
-    let (endpoint, method) = ("/records/{id}", "PUT");
-
-    let result = match backend {
-        WriteBackend::Local => {
-            update::update_record(store, &id, update_request, Some(metrics_registry.clone()))
-                .await
-                .map_err(|e| (status_for(e.to_status_code()), e.to_string()))
-        }
-        #[cfg(feature = "kubernetes")]
-        WriteBackend::Kubernetes(ref client) => client
-            .update(&id, &update_request)
-            .await
-            .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
-    };
-
-    let reply: Box<dyn warp::Reply> = match result {
-        Ok(record) => {
-            record_api_metrics(
-                endpoint,
-                method,
-                200,
-                start.elapsed().as_secs_f64(),
-                &metrics_registry,
-            )
-            .await;
-            Box::new(warp::reply::with_status(
-                warp::reply::json(&update::ApiResponse::success(record)),
-                warp::http::StatusCode::OK,
-            ))
-        }
-        Err((code, e)) => {
-            record_api_metrics(
-                endpoint,
-                method,
-                code.as_u16(),
-                start.elapsed().as_secs_f64(),
-                &metrics_registry,
-            )
-            .await;
-            Box::new(warp::reply::with_status(
-                warp::reply::json(&update::ApiResponse::<update::DnsRecord>::error(e)),
-                code,
-            ))
-        }
-    };
-    Ok(reply)
-}
-
-async fn delete_record_handler(
-    id: String,
-    store: Arc<LmdbStore>,
-    metrics_registry: Arc<RwLock<MetricsRegistry>>,
-    backend: WriteBackend,
-) -> Result<Box<dyn warp::Reply>, warp::Rejection> {
-    let start = std::time::Instant::now();
-    let (endpoint, method) = ("/records/{id}", "DELETE");
-
-    let result = match backend {
-        WriteBackend::Local => update::delete_record(store, &id, Some(metrics_registry.clone()))
-            .await
-            .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
-        #[cfg(feature = "kubernetes")]
-        WriteBackend::Kubernetes(ref client) => client
-            .delete(&id)
-            .await
-            .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
-    };
-
-    let reply: Box<dyn warp::Reply> = match result {
-        Ok(()) => {
-            record_api_metrics(
-                endpoint,
-                method,
-                204,
-                start.elapsed().as_secs_f64(),
-                &metrics_registry,
-            )
-            .await;
-            Box::new(warp::reply::with_status(
-                warp::reply(),
-                warp::http::StatusCode::NO_CONTENT,
-            ))
-        }
-        Err((code, e)) => {
-            record_api_metrics(
-                endpoint,
-                method,
-                code.as_u16(),
-                start.elapsed().as_secs_f64(),
-                &metrics_registry,
-            )
-            .await;
-            Box::new(warp::reply::with_status(
-                warp::reply::json(&update::ApiResponse::<()>::error(e)),
-                code,
-            ))
-        }
-    };
-    Ok(reply)
-}
-
-async fn list_records_handler(
-    query_params: std::collections::HashMap<String, String>,
-    store: Arc<LmdbStore>,
-    metrics_registry: Arc<RwLock<MetricsRegistry>>,
-) -> Result<Box<dyn warp::Reply>, warp::Rejection> {
-    let start = std::time::Instant::now();
-    let (endpoint, method) = ("/records", "GET");
-
-    let page = query_params
-        .get("page")
-        .and_then(|p| p.parse::<usize>().ok())
-        .unwrap_or(1);
-    let per_page = query_params
-        .get("per_page")
-        .and_then(|p| p.parse::<usize>().ok())
-        .unwrap_or(50);
-
-    let reply: Box<dyn warp::Reply> =
-        match update::list_records(store, page, per_page, Some(metrics_registry.clone())).await {
-            Ok(list) => {
-                record_api_metrics(
-                    endpoint,
-                    method,
-                    200,
-                    start.elapsed().as_secs_f64(),
-                    &metrics_registry,
-                )
-                .await;
-                Box::new(warp::reply::with_status(
-                    warp::reply::json(&update::ApiResponse::success(list)),
-                    warp::http::StatusCode::OK,
-                ))
-            }
-            Err(e) => {
-                let code = status_for(e.to_status_code());
-                record_api_metrics(
-                    endpoint,
-                    method,
-                    code.as_u16(),
-                    start.elapsed().as_secs_f64(),
-                    &metrics_registry,
-                )
-                .await;
-                Box::new(warp::reply::with_status(
-                    warp::reply::json(&update::ApiResponse::<update::RecordListResponse>::error(
-                        e.to_string(),
-                    )),
-                    code,
-                ))
-            }
-        };
-    Ok(reply)
-}
-
-async fn create_record_handler(
-    create_request: update::CreateRecordRequest,
-    store: Arc<LmdbStore>,
-    metrics_registry: Arc<RwLock<MetricsRegistry>>,
-    backend: WriteBackend,
-) -> Result<Box<dyn warp::Reply>, warp::Rejection> {
-    let start = std::time::Instant::now();
-    let (endpoint, method) = ("/records", "POST");
-
-    let result = match backend {
-        WriteBackend::Local => update::create_record_from_request(
-            store,
-            create_request,
-            Some(metrics_registry.clone()),
-        )
-        .await
-        .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
-        #[cfg(feature = "kubernetes")]
-        WriteBackend::Kubernetes(ref client) => client
-            .create(&create_request)
-            .await
-            .map_err(|e| (status_for(e.to_status_code()), e.to_string())),
-    };
-
-    let reply: Box<dyn warp::Reply> = match result {
-        Ok(record) => {
-            record_api_metrics(
-                endpoint,
-                method,
-                201,
-                start.elapsed().as_secs_f64(),
-                &metrics_registry,
-            )
-            .await;
-            Box::new(warp::reply::with_status(
-                warp::reply::json(&update::ApiResponse::success(record)),
-                warp::http::StatusCode::CREATED,
-            ))
-        }
-        Err((code, e)) => {
-            record_api_metrics(
-                endpoint,
-                method,
-                code.as_u16(),
-                start.elapsed().as_secs_f64(),
-                &metrics_registry,
-            )
-            .await;
-            Box::new(warp::reply::with_status(
-                warp::reply::json(&update::ApiResponse::<update::DnsRecord>::error(e)),
-                code,
-            ))
-        }
-    };
-    Ok(reply)
 }

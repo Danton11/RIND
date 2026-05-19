@@ -15,3 +15,7 @@ data:
   DISABLE_FILE_LOGGING: {{ .Values.config.disableFileLogging | quote }}
   RIND_LMDB_PATH: {{ .Values.config.lmdbPath | quote }}
   RIND_RESYNC_INTERVAL_SECS: {{ .Values.config.resyncIntervalSecs | quote }}
+  {{- if .Values.tracing.enabled }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.tracing.otlpEndpoint | quote }}
+  OTEL_SERVICE_NAME: "rind"
+  {{- end }}

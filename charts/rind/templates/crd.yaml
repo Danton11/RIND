@@ -65,57 +65,41 @@ spec:
                       type: string
                     serial:
                       type: integer
-                      format: int64
-                      minimum: 0
-                      maximum: 4294967295
+                      format: int32
                     refresh:
                       type: integer
-                      format: int64
-                      minimum: 0
-                      maximum: 4294967295
+                      format: int32
                     retry:
                       type: integer
-                      format: int64
-                      minimum: 0
-                      maximum: 4294967295
+                      format: int32
                     expire:
                       type: integer
-                      format: int64
-                      minimum: 0
-                      maximum: 4294967295
+                      format: int32
                     minimum:
                       type: integer
-                      format: int64
-                      minimum: 0
-                      maximum: 4294967295
+                      format: int32
                     priority:
                       type: integer
                       format: int32
-                      minimum: 0
-                      maximum: 65535
                     weight:
                       type: integer
                       format: int32
-                      minimum: 0
-                      maximum: 65535
                     port:
                       type: integer
                       format: int32
-                      minimum: 0
-                      maximum: 65535
                   x-kubernetes-validations:
                     - rule: "self.type == 'A' || self.type == 'AAAA' ? has(self.ip) : true"
                       message: "ip is required for A and AAAA records"
-                    - rule: "(self.type == 'CNAME' || self.type == 'PTR' || self.type == 'NS' || self.type == 'SRV') ? has(self.target) : true"
-                      message: "target is required for CNAME, PTR, NS, and SRV records"
+                    - rule: "self.type == 'CNAME' || self.type == 'PTR' || self.type == 'NS' ? has(self.target) : true"
+                      message: "target is required for CNAME, PTR, and NS records"
                     - rule: "self.type == 'MX' ? has(self.preference) && has(self.exchange) : true"
                       message: "preference and exchange are required for MX records"
                     - rule: "self.type == 'TXT' ? has(self.strings) : true"
                       message: "strings is required for TXT records"
                     - rule: "self.type == 'SOA' ? has(self.mname) && has(self.rname) && has(self.serial) && has(self.refresh) && has(self.retry) && has(self.expire) && has(self.minimum) : true"
                       message: "mname, rname, serial, refresh, retry, expire, and minimum are required for SOA records"
-                    - rule: "self.type == 'SRV' ? has(self.priority) && has(self.weight) && has(self.port) : true"
-                      message: "priority, weight, and port are required for SRV records"
+                    - rule: "self.type == 'SRV' ? has(self.priority) && has(self.weight) && has(self.port) && has(self.target) : true"
+                      message: "priority, weight, port, and target are required for SRV records"
             status:
               type: object
               properties:

@@ -1,7 +1,7 @@
 # values-eks.yaml — production deployment on EKS
 # Usage: helm install rind ./charts/rind -n rind-system --create-namespace -f charts/rind/values-eks.yaml
 
-replicaCount: 2
+replicaCount: 3
 
 image:
   repository: ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/rind
@@ -28,7 +28,7 @@ resources:
 
 autoscaling:
   enabled: true
-  minReplicas: 2
+  minReplicas: 4
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
 
@@ -47,3 +47,14 @@ metrics:
   serviceMonitor:
     enabled: true
     interval: 10s
+
+tracing:
+  enabled: true
+  otlpEndpoint: "http://tempo.monitoring.svc.cluster.local:4318"
+
+# Provision Grafana datasources + dashboards on EKS where the monitoring
+# stack is installed alongside.
+grafanaSidecar:
+  loki: true
+  tempo: true
+  dashboards: true

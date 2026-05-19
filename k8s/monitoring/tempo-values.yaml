@@ -1,0 +1,24 @@
+# Helm values for grafana/tempo — single binary mode
+# Deployed alongside Prometheus, Loki, and Grafana.
+
+tempo:
+  storage:
+    trace:
+      backend: local
+      local:
+        path: /var/tempo/traces
+  retention: 168h
+
+persistence:
+  enabled: true
+  storageClassName: gp3
+  size: 10Gi
+
+replicas: 1
+
+traces:
+  otlp:
+    grpc:
+      enabled: true
+    http:
+      enabled: true

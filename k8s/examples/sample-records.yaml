@@ -81,26 +81,26 @@ spec:
 apiVersion: dns.rind.dev/v1alpha1
 kind: DnsRecord
 metadata:
-  name: zone-soa
+  name: soa-record
   namespace: rind-system
 spec:
   name: example.com
-  ttl: 3600
+  ttl: 86400
   class: IN
   recordData:
     type: SOA
     mname: ns1.example.com
-    rname: hostmaster.example.com
-    serial: 2026050801
-    refresh: 7200
-    retry: 3600
-    expire: 1209600
+    rname: admin.example.com
+    serial: 2024010101
+    refresh: 3600
+    retry: 900
+    expire: 604800
     minimum: 300
 ---
 apiVersion: dns.rind.dev/v1alpha1
 kind: DnsRecord
 metadata:
-  name: sip-srv
+  name: sip-srv-record
   namespace: rind-system
 spec:
   name: _sip._tcp.example.com
@@ -109,6 +109,6 @@ spec:
   recordData:
     type: SRV
     priority: 10
-    weight: 5
+    weight: 60
     port: 5060
     target: sipserver.example.com

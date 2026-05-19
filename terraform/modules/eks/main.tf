@@ -6,6 +6,10 @@ variable "node_instance_type" { type = string }
 variable "node_desired_count" { type = number }
 variable "node_min_count" { type = number }
 variable "node_max_count" { type = number }
+variable "enable_ebs_csi" {
+  type    = bool
+  default = false
+}
 
 data "aws_iam_policy_document" "eks_assume_role" {
   statement {
@@ -111,10 +115,48 @@ resource "aws_iam_openid_connect_provider" "eks" {
   url             = aws_eks_cluster.main.identity[0].oidc[0].issuer
 }
 
-# EBS CSI driver addon
+# EBS CSI driver — IRSA role so the controller pod can call EC2 APIs
+data "aws_iam_policy_document" "ebs_csi_assume_role" {
+  count = var.enable_ebs_csi ? 1 : 0
+
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.eks.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${replace(aws_eks_cluster.main.identity[0].oidc[0].issuer, "https://", "")}:sub"
+      values   = ["system:serviceaccount:kube-system:ebs-csi-controller-sa"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "${replace(aws_eks_cluster.main.identity[0].oidc[0].issuer, "https://", "")}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "ebs_csi" {
+  count              = var.enable_ebs_csi ? 1 : 0
+  name               = "${var.cluster_name}-ebs-csi-role"
+  assume_role_policy = data.aws_iam_policy_document.ebs_csi_assume_role[0].json
+}
+
+resource "aws_iam_role_policy_attachment" "ebs_csi" {
+  count      = var.enable_ebs_csi ? 1 : 0
+  role       = aws_iam_role.ebs_csi[0].name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy"
+}
+
 resource "aws_eks_addon" "ebs_csi" {
-  cluster_name = aws_eks_cluster.main.name
-  addon_name   = "aws-ebs-csi-driver"
+  count                    = var.enable_ebs_csi ? 1 : 0
+  cluster_name             = aws_eks_cluster.main.name
+  addon_name               = "aws-ebs-csi-driver"
+  service_account_role_arn = aws_iam_role.ebs_csi[0].arn
+
+  depends_on = [aws_eks_node_group.workers]
 }
 
 # Outputs
@@ -140,4 +182,14 @@ output "oidc_provider_url" {
 
 output "node_role_arn" {
   value = aws_iam_role.node.arn
+}
+
+# Force consumers (helm releases, kubectl_manifest StorageClass) to wait
+# until the data plane is ready, not just the API server.
+output "node_group_id" {
+  value = aws_eks_node_group.workers.id
+}
+
+output "ebs_csi_addon_id" {
+  value = try(aws_eks_addon.ebs_csi[0].id, null)
 }

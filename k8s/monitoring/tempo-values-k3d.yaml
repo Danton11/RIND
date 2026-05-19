@@ -1,0 +1,22 @@
+# Helm values for grafana/tempo — k3d local development
+# No persistent storage (traces lost on pod restart, fine for dev).
+
+tempo:
+  storage:
+    trace:
+      backend: local
+      local:
+        path: /var/tempo/traces
+  retention: 24h
+
+persistence:
+  enabled: false
+
+replicas: 1
+
+traces:
+  otlp:
+    grpc:
+      enabled: true
+    http:
+      enabled: true

@@ -19,8 +19,6 @@ graph LR
     Store --> Metrics[HTTP :9090<br/>Prometheus metrics]
 ```
 
-LMDB is opened via `heed`. Every CRUD mutation is a single transaction covering the record store, the name index, a versioned changelog, and rolling state-hash metadata — so either all of it lands or none of it does.
-
 ### Kubernetes Mode
 
 Multiple identical pods each watch the DnsRecord CRD and sync to their local LMDB:
@@ -45,10 +43,6 @@ graph LR
 ### Kubernetes (k3d)
 
 ```bash
-# Install prereqs (docker, kubectl, k3d, dig). Idempotent — skip if you
-# already have them. Detects pacman / apt / dnf / brew.
-./scripts/install-prereqs.sh
-
 # Spin up a local cluster with RIND
 ./scripts/k3d-setup.sh
 
@@ -137,23 +131,13 @@ docker build --build-arg FEATURES=kubernetes -f docker/Dockerfile .
 
 ```bash
 cargo test                              # standalone tests
-cargo test --features kubernetes        # + CRD + watcher tests
+cargo test --features kubernetes        # + CRD conversion tests
 cargo bench
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-To run the full CI gauntlet locally:
-
-```bash
-./scripts/ci-local.sh rust         # fmt + clippy + test, both feature flags
-./scripts/ci-local.sh shellcheck   # bash lint + migrate-to-crd fixture test
-./scripts/ci-local.sh manifests    # helm lint + kubeconform + kustomize render
-./scripts/ci-local.sh smoke        # full k3d cluster smoke
-./scripts/ci-local.sh all          # everything, in CI order
-```
-
-CI mirrors the same steps via `.github/workflows/ci.yml` on every push/PR.
+CI runs `fmt --check`, `clippy`, and `test` on every push/PR via GitHub Actions.
 
 ## Deployment Options
 

@@ -9,7 +9,7 @@ set -euo pipefail
 # Usage:
 #   ./scripts/ci-local.sh rust         # fmt + clippy + test, both feature flags
 #   ./scripts/ci-local.sh shellcheck   # bash lint + migrate fixture test
-#   ./scripts/ci-local.sh manifests    # helm lint + kubeconform + kustomize
+#   ./scripts/ci-local.sh manifests    # helm lint + kubeconform
 #   ./scripts/ci-local.sh smoke        # full k3d roundtrip (slowest)
 #   ./scripts/ci-local.sh all          # everything, in CI order
 
@@ -112,18 +112,13 @@ run_manifests() {
     helm template rind "$PROJECT_DIR/charts/rind" 2>/dev/null \
         | "$KUBECONFORM" -strict -summary -skip DnsRecord -ignore-missing-schemas
 
-    step "kustomize render k8s/base + kubeconform"
-    kubectl kustomize "$PROJECT_DIR/k8s/base/" \
+    step "helm template (k3d values) + kubeconform"
+    helm template rind "$PROJECT_DIR/charts/rind" -f "$PROJECT_DIR/charts/rind/values-k3d.yaml" 2>/dev/null \
         | "$KUBECONFORM" -strict -summary -skip DnsRecord -ignore-missing-schemas
 
-    step "kustomize render k8s/overlays/k3d + kubeconform"
-    kubectl kustomize "$PROJECT_DIR/k8s/overlays/k3d/" \
-        | "$KUBECONFORM" -strict -summary -skip DnsRecord -ignore-missing-schemas
-
-    # EKS overlay references a placeholder ECR image that scripts/eks-setup.sh
-    # rewrites at deploy time. Validate structural correctness only.
-    step "kustomize render k8s/overlays/eks (structural)"
-    kubectl kustomize "$PROJECT_DIR/k8s/overlays/eks/" \
+    step "helm template (eks values) + kubeconform"
+    helm template rind "$PROJECT_DIR/charts/rind" -f "$PROJECT_DIR/charts/rind/values-eks.yaml" \
+        --set image.repository=test 2>/dev/null \
         | "$KUBECONFORM" -summary -skip DnsRecord -ignore-missing-schemas
 
     ok "manifests"
@@ -141,8 +136,9 @@ run_smoke() {
     # difference between this script and CI. CI always starts cold.
     if k3d cluster list 2>/dev/null | grep -q '^rind-dev '; then
         step "Reusing existing rind-dev cluster (run teardown manually for a cold run)"
-        # Re-applying manifests against the already-imported image is cheap.
-        kubectl apply -k "$PROJECT_DIR/k8s/overlays/k3d/" >/dev/null
+        helm upgrade --install rind "$PROJECT_DIR/charts/rind" \
+            -n rind-system --create-namespace \
+            -f "$PROJECT_DIR/charts/rind/values-k3d.yaml" >/dev/null
         kubectl rollout status deployment/rind -n rind-system --timeout=120s
     else
         step "Bringing up k3d cluster from scratch"
@@ -222,10 +218,10 @@ run_smoke() {
     [ "$rc" = "NXDOMAIN" ] || fail "expected NXDOMAIN after delete, got '$rc'"
     echo "    DELETE 204, dig → NXDOMAIN"
 
-    step "/health"
-    curl -sS http://localhost:30080/health | jq -e '.ready == true' >/dev/null \
-        || fail "/health did not return ready=true"
-    echo "    /health → ready=true"
+    step "/readyz"
+    curl -sS http://localhost:30080/readyz | jq -e '.status == "pass"' >/dev/null \
+        || fail "/readyz did not return status=pass"
+    echo "    /readyz → pass"
 
     ok "smoke"
 }
@@ -237,9 +233,9 @@ Usage: $0 <command>
 Commands:
   rust         cargo fmt + clippy (both feature flags) + test (both feature flags)
   shellcheck   shellcheck scripts/*.sh + migrate-to-crd fixture test
-  manifests    helm lint + kubeconform + kustomize (base, k3d, eks)
+  manifests    helm lint + kubeconform (default, k3d, eks values)
   smoke        full k3d cluster smoke — setup if needed, apply samples,
-               dig 9 record types, REST CRUD + RRset 409, /health
+               dig 9 record types, REST CRUD + RRset 409, /readyz
   all          rust + shellcheck + manifests + smoke, in CI order
 
 This mirrors .github/workflows/ci.yml step-for-step. Edits to one should

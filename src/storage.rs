@@ -314,6 +314,7 @@ impl LmdbStore {
     /// index entry is removed and its contribution to the state hash is
     /// XORed out before the new one is XORed in. The changelog op kind is
     /// [`OpKind::Update`] on replace and [`OpKind::Create`] on first insert.
+    #[tracing::instrument(name = "lmdb.put_record", skip(self, record), fields(record_id = %record.id, record_name = %record.name))]
     pub fn put_record(&self, record: &DnsRecord) -> Result<(), StorageError> {
         let mut wtxn = self.env.write_txn()?;
         self.put_record_in_txn(&mut wtxn, record)?;
@@ -326,6 +327,7 @@ impl LmdbStore {
     /// so the log stays one-entry-per-mutation — but the single `fdatasync`
     /// at commit amortizes across all N records. Intended for bulk-write
     /// paths (bench harness today, changelog replay later).
+    #[tracing::instrument(name = "lmdb.put_records_batch", skip(self, records), fields(count = records.len()))]
     pub fn put_records_batch(&self, records: &[DnsRecord]) -> Result<(), StorageError> {
         let mut wtxn = self.env.write_txn()?;
         for record in records {
@@ -381,6 +383,7 @@ impl LmdbStore {
 
     /// Delete a record by UUID. Returns `true` if a row was removed,
     /// `false` if the id was not present.
+    #[tracing::instrument(name = "lmdb.delete_record", skip(self), fields(record_id = %id))]
     pub fn delete_record_by_id(&self, id: &str) -> Result<bool, StorageError> {
         let id_bytes = id.as_bytes();
         let mut wtxn = self.env.write_txn()?;
@@ -420,6 +423,7 @@ impl LmdbStore {
     // ---------- reads ----------
 
     /// Fetch a record by its UUID.
+    #[tracing::instrument(name = "lmdb.get_record", skip(self), fields(record_id = %id))]
     pub fn get_record_by_id(&self, id: &str) -> Result<Option<DnsRecord>, StorageError> {
         let rtxn = self.env.read_txn()?;
         match self.records.get(&rtxn, id.as_bytes())? {
@@ -433,6 +437,7 @@ impl LmdbStore {
     /// legal (MX preference set, NS delegation set, TXT fan-out), this is
     /// the right call. A/AAAA currently enforce singleton via the write
     /// path, but that's a policy choice — the index already supports N rows.
+    #[tracing::instrument(name = "lmdb.find_by_name_type", skip(self), fields(name = %name, type_code))]
     pub fn find_records_by_name_and_type(
         &self,
         name: &str,

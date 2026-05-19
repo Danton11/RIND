@@ -2,7 +2,10 @@ apiVersion: v2
 name: rind
 description: Kubernetes-native DNS server with CRD-based record management
 type: application
-version: 0.1.0
+# 0.2.0: breaking — Deployment → StatefulSet when persistence.enabled,
+# probes moved to /healthz /readyz /livez, grafana sidecar gated on its
+# own values keys (was metrics.serviceMonitor.enabled).
+version: 0.2.0
 keywords:
   - dns
   - kubernetes

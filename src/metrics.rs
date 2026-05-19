@@ -1,11 +1,11 @@
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server, StatusCode,
-};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{extract::State, Router};
 use prometheus::{Counter, CounterVec, Gauge, HistogramVec, Opts, Registry, TextEncoder};
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -380,66 +380,37 @@ impl MetricsServer {
         &self,
         addr: SocketAddr,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let registry = self.registry.clone();
+        let app = Router::new()
+            .route("/metrics", get(metrics_handler))
+            .with_state(self.registry.clone());
 
-        let make_svc = make_service_fn(move |_conn| {
-            let registry = registry.clone();
-            async move {
-                Ok::<_, Infallible>(service_fn(move |req| {
-                    let registry = registry.clone();
-                    async move { handle_metrics_request(req, registry).await }
-                }))
-            }
-        });
-
-        let server = Server::bind(&addr).serve(make_svc);
-
+        let listener = TcpListener::bind(addr).await?;
         log::info!("Metrics server starting on http://{}/metrics", addr);
-
-        if let Err(e) = server.await {
-            log::error!("Metrics server error: {}", e);
-            return Err(Box::new(e));
-        }
-
+        axum::serve(listener, app).await?;
         Ok(())
     }
 }
 
-/// Handle HTTP requests to the metrics endpoint
-async fn handle_metrics_request(
-    req: Request<Body>,
-    registry: Arc<RwLock<MetricsRegistry>>,
-) -> Result<Response<Body>, Infallible> {
-    let response = match req.uri().path() {
-        "/metrics" => {
-            let registry = registry.read().await;
-            match registry.gather_metrics() {
-                Ok(metrics) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header("Content-Type", "text/plain; version=0.0.4")
-                    .body(Body::from(metrics))
-                    .unwrap_or_else(|_| {
-                        Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .body(Body::from("Failed to build response"))
-                            .unwrap()
-                    }),
-                Err(e) => {
-                    log::error!("Failed to gather metrics: {}", e);
-                    Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(Body::from("Failed to gather metrics"))
-                        .unwrap()
-                }
-            }
+async fn metrics_handler(
+    State(registry): State<Arc<RwLock<MetricsRegistry>>>,
+) -> impl IntoResponse {
+    let registry = registry.read().await;
+    match registry.gather_metrics() {
+        Ok(metrics) => (
+            StatusCode::OK,
+            [("content-type", "text/plain; version=0.0.4")],
+            metrics,
+        )
+            .into_response(),
+        Err(e) => {
+            log::error!("Failed to gather metrics: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to gather metrics",
+            )
+                .into_response()
         }
-        _ => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::from("Not Found"))
-            .unwrap(),
-    };
-
-    Ok(response)
+    }
 }
 
 #[cfg(test)]

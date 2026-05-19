@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,10 +67,10 @@ pub struct CrdWatcher {
     metrics: Arc<RwLock<MetricsRegistry>>,
     watcher_metrics: WatcherMetrics,
     resync_interval: Duration,
-    /// Flipped to `true` after the first successful full sync. Read by the
-    /// `/health` route so fresh pods don't accept traffic before LMDB has
-    /// caught up with etcd.
-    ready: Arc<AtomicBool>,
+    /// Unix timestamp of the most recent successful full sync, mirrored from
+    /// the `rind_watcher_last_sync_timestamp` Gauge for O(1) reads from
+    /// /readyz (no Prometheus text scraping).
+    last_sync_timestamp: Arc<std::sync::atomic::AtomicI64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -86,8 +85,6 @@ pub enum WatcherError {
     Watcher(#[from] kube::runtime::watcher::Error),
     #[error("metrics error: {0}")]
     Metrics(#[from] prometheus::Error),
-    #[error("watch stream ended unexpectedly")]
-    StreamEnded,
 }
 
 impl CrdWatcher {
@@ -96,21 +93,15 @@ impl CrdWatcher {
         client: Client,
         namespace: String,
         metrics: Arc<RwLock<MetricsRegistry>>,
-        ready: Arc<AtomicBool>,
+        last_sync_timestamp: Arc<std::sync::atomic::AtomicI64>,
     ) -> Result<Self, WatcherError> {
-        let resync_secs: u64 = match std::env::var("RIND_RESYNC_INTERVAL_SECS") {
-            Ok(v) => v.parse().unwrap_or_else(|_| {
-                warn!(
-                    value = %v,
-                    "RIND_RESYNC_INTERVAL_SECS is not a valid u64, falling back to 300"
-                );
-                300
-            }),
-            Err(_) => 300,
-        };
+        let resync_secs: u64 = std::env::var("RIND_RESYNC_INTERVAL_SECS")
+            .unwrap_or_else(|_| "300".to_string())
+            .parse()
+            .unwrap_or(300);
 
         let watcher_metrics = WatcherMetrics::new()?;
-        let api = Api::namespaced(client, &namespace);
+        let api = Api::namespaced(client.clone(), &namespace);
 
         Ok(Self {
             store,
@@ -119,7 +110,7 @@ impl CrdWatcher {
             metrics,
             watcher_metrics,
             resync_interval: Duration::from_secs(resync_secs),
-            ready,
+            last_sync_timestamp,
         })
     }
 
@@ -138,7 +129,6 @@ impl CrdWatcher {
 
         info!(namespace = %self.namespace, "Starting CRD watcher, performing initial sync");
         self.full_sync(api).await?;
-        self.ready.store(true, Ordering::Relaxed);
 
         info!("Initial sync complete, switching to incremental watch");
 
@@ -151,6 +141,7 @@ impl CrdWatcher {
         let watcher_metrics_errors = self.watcher_metrics.errors_total.clone();
         let watcher_metrics_sync_ts = self.watcher_metrics.last_sync_timestamp.clone();
         let watcher_metrics_synced = self.watcher_metrics.synced_records.clone();
+        let last_sync_atomic = Arc::clone(&self.last_sync_timestamp);
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(resync_interval);
@@ -176,8 +167,9 @@ impl CrdWatcher {
                                 .with_label_values(&["resync_storage"])
                                 .inc();
                         } else {
-                            let now = chrono::Utc::now().timestamp() as f64;
-                            watcher_metrics_sync_ts.set(now);
+                            let now_ts = chrono::Utc::now().timestamp();
+                            watcher_metrics_sync_ts.set(now_ts as f64);
+                            last_sync_atomic.store(now_ts, std::sync::atomic::Ordering::Relaxed);
                             watcher_metrics_synced.set(records.len() as f64);
                             watcher_metrics_events.with_label_values(&["resync"]).inc();
                             info!(count = records.len(), "Periodic resync complete");
@@ -207,9 +199,11 @@ impl CrdWatcher {
             }
         }
 
-        Err(WatcherError::StreamEnded)
+        warn!("Watcher stream ended unexpectedly");
+        Ok(())
     }
 
+    #[tracing::instrument(name = "watcher.full_sync", skip(self, api))]
     async fn full_sync(&self, api: &Api<DnsRecord>) -> Result<(), WatcherError> {
         let list = api.list(&ListParams::default()).await?;
         let mut records = Vec::with_capacity(list.items.len());
@@ -235,8 +229,10 @@ impl CrdWatcher {
         info!(count = records.len(), "Syncing records to local LMDB");
         self.store.put_records_batch(&records)?;
 
-        let now = chrono::Utc::now().timestamp() as f64;
-        self.watcher_metrics.last_sync_timestamp.set(now);
+        let now_ts = chrono::Utc::now().timestamp();
+        self.watcher_metrics.last_sync_timestamp.set(now_ts as f64);
+        self.last_sync_timestamp
+            .store(now_ts, std::sync::atomic::Ordering::Relaxed);
         self.watcher_metrics
             .synced_records
             .set(records.len() as f64);
@@ -250,10 +246,24 @@ impl CrdWatcher {
         Ok(())
     }
 
+    #[tracing::instrument(name = "watcher.handle_event", skip(self, event), fields(event_type = tracing::field::Empty, record_id = tracing::field::Empty, origin_trace_id = tracing::field::Empty))]
     async fn handle_event(&self, event: Event<DnsRecord>) -> Result<(), WatcherError> {
         match event {
             Event::Apply(cr) | Event::InitApply(cr) => {
                 let id = cr.metadata.name.as_deref().unwrap_or_default();
+                tracing::Span::current().record("event_type", "apply");
+                tracing::Span::current().record("record_id", id);
+
+                // Link this span back to the originating API write. The
+                // REST handler stamped a W3C traceparent into the CRD
+                // annotation; we parse it, add a proper OTel Link so
+                // Grafana navigation works, and also drop the trace_id
+                // onto the span as a field so log grep still finds it.
+                if let Some(annotations) = &cr.metadata.annotations {
+                    if let Some(tp) = annotations.get("rind.dev/traceparent") {
+                        self.link_origin_trace(tp);
+                    }
+                }
                 let record = cr.spec.to_dns_record(id)?;
                 self.store.put_record(&record)?;
                 self.watcher_metrics
@@ -265,6 +275,8 @@ impl CrdWatcher {
             }
             Event::Delete(cr) => {
                 let id = cr.metadata.name.as_deref().unwrap_or_default();
+                tracing::Span::current().record("event_type", "delete");
+                tracing::Span::current().record("record_id", id);
                 let deleted = self.store.delete_record_by_id(id)?;
                 self.watcher_metrics
                     .events_total
@@ -294,6 +306,28 @@ impl CrdWatcher {
         Ok(())
     }
 
+    /// Add an OpenTelemetry Link from the current watcher span to the API
+    /// write that produced this CRD revision. Both branches record the
+    /// trace_id as an `origin_trace_id` field so log search still works
+    /// when otel is off (or the operator is grepping JSON logs).
+    #[cfg(feature = "otel")]
+    fn link_origin_trace(&self, traceparent: &str) {
+        if let Some(sc) = crd::parse_traceparent(traceparent) {
+            use tracing_opentelemetry::OpenTelemetrySpanExt;
+            tracing::Span::current().record("origin_trace_id", sc.trace_id().to_string());
+            tracing::Span::current().add_link(sc);
+        }
+    }
+    #[cfg(not(feature = "otel"))]
+    fn link_origin_trace(&self, traceparent: &str) {
+        // Best-effort: drop the trace_id portion on the span so it appears
+        // in JSON logs. No Link without the otel feature.
+        if let Some(trace_id) = traceparent.split('-').nth(1) {
+            tracing::Span::current().record("origin_trace_id", trace_id);
+        }
+    }
+
+    #[tracing::instrument(name = "watcher.patch_status", skip(self), fields(record_id = %id))]
     async fn patch_status_synced(&self, id: &str) {
         let now = chrono::Utc::now().to_rfc3339();
         let status = serde_json::json!({

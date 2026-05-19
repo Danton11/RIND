@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Declarative install of the monitoring stack into the k3d cluster.
-# All configuration lives in the values files next to this script.
+# Declarative install of the full observability stack into k3d.
+# Metrics (Prometheus), Logs (Loki), Traces (Tempo), Dashboards (Grafana).
 #
 # Usage: ./k8s/monitoring/install.sh
 
@@ -18,38 +18,59 @@ helm repo add prometheus-community https://prometheus-community.github.io/helm-c
 helm repo add grafana https://grafana.github.io/helm-charts 2>/dev/null || true
 helm repo update
 
+# Chart versions are pinned — must match terraform/helm.tf so the two
+# install paths produce the same stack.
+KPS_VERSION="${KPS_VERSION:-62.7.0}"        # kube-prometheus-stack
+LOKI_VERSION="${LOKI_VERSION:-7.0.0}"
+PROMTAIL_VERSION="${PROMTAIL_VERSION:-6.16.6}"
+TEMPO_VERSION="${TEMPO_VERSION:-1.12.0}"
+
 # Install kube-prometheus-stack (Prometheus + Grafana + Alertmanager)
-log "Installing kube-prometheus-stack..."
+log "Installing kube-prometheus-stack ($KPS_VERSION)..."
 helm upgrade --install monitoring prometheus-community/kube-prometheus-stack \
+  --version "$KPS_VERSION" \
   --namespace monitoring --create-namespace \
   -f "$SCRIPT_DIR/values.yaml" \
   --wait --timeout 5m
 
-# Install Loki + Promtail (log aggregation)
-log "Installing Loki stack..."
-helm upgrade --install loki grafana/loki-stack \
+# Install Loki (log aggregation)
+log "Installing Loki ($LOKI_VERSION)..."
+helm upgrade --install loki grafana/loki \
+  --version "$LOKI_VERSION" \
   --namespace monitoring \
-  -f "$SCRIPT_DIR/loki-values.yaml" \
+  -f "$SCRIPT_DIR/loki-values-k3d.yaml" \
   --wait --timeout 3m
 
-# Apply ServiceMonitor + dashboard ConfigMap via kustomize
-log "Applying RIND ServiceMonitor and dashboards..."
-kubectl apply -k "$SCRIPT_DIR"
+# Install Promtail (ships logs to Loki)
+log "Installing Promtail ($PROMTAIL_VERSION)..."
+helm upgrade --install promtail grafana/promtail \
+  --version "$PROMTAIL_VERSION" \
+  --namespace monitoring \
+  --set "config.clients[0].url=http://loki-gateway.monitoring.svc.cluster.local/loki/api/v1/push" \
+  --wait --timeout 2m
+
+# Install Tempo (distributed tracing)
+log "Installing Tempo ($TEMPO_VERSION)..."
+helm upgrade --install tempo grafana/tempo \
+  --version "$TEMPO_VERSION" \
+  --namespace monitoring \
+  -f "$SCRIPT_DIR/tempo-values-k3d.yaml" \
+  --wait --timeout 3m
+
+# ServiceMonitors and dashboards are deployed by the RIND Helm chart
+# (templates/servicemonitor.yaml and templates/grafana-dashboards.yaml)
 
 # Show status
 log ""
-log "=== Monitoring Stack Installed ==="
+log "=== Observability Stack Installed ==="
 log ""
 log "  Grafana:      http://localhost:31000  (admin / rind)"
 log "  Prometheus:   http://localhost:31090"
-log "  Alertmanager: http://localhost:31093"
 log ""
-log "  These ports are exposed by k3d-setup.sh. If your cluster was created"
-log "  without them, use port-forward instead:"
-log "    kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80"
-log "    kubectl port-forward -n monitoring svc/monitoring-kube-prometheus-prometheus 9091:9090"
+log "  Datasources (auto-provisioned by RIND Helm chart):"
+log "    Prometheus  — metrics"
+log "    Loki        — logs     (query: {namespace=\"rind-system\"})"
+log "    Tempo       — traces   (query: {resource.service.name=\"rind\"})"
 log ""
-log "  Loki is available as a Grafana data source."
-log "  To add it manually: URL = http://loki.monitoring:3100"
+log "  All ports exposed via k3d node ports."
 log ""
-log "  RIND metrics are scraped every 10s via the ServiceMonitor."

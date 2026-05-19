@@ -40,9 +40,10 @@ spec:
       containers:
         - name: canary
           image: "{{ .Values.canary.image.repository }}:{{ .Values.canary.image.tag }}"
-          # `pip install` writes to site-packages, so readOnlyRootFilesystem
-          # would break this without a writable overlay. Sidecar isn't on the
-          # DNS data path; capability drop + no-privilege-escalation is enough.
+          # `pip install requests` writes to site-packages, so the canary
+          # can't run with `readOnlyRootFilesystem`. Drop caps + no
+          # privilege escalation is the achievable hardening here; the
+          # canary isn't on the DNS data path so the risk is bounded.
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -66,17 +67,20 @@ spec:
               mountPath: /scripts
           resources:
             {{- toYaml .Values.canary.resources | nindent 12 }}
+          # `pip install requests` at startup typically takes 5-15s on a
+          # warm image and longer on a cold pull. 30s initial delay
+          # avoids restart loops without an extreme upper bound.
           readinessProbe:
             httpGet:
               path: /health
               port: 8090
-            initialDelaySeconds: 5
+            initialDelaySeconds: 30
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /health
               port: 8090
-            initialDelaySeconds: 10
+            initialDelaySeconds: 60
             periodSeconds: 30
       volumes:
         - name: scripts

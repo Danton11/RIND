@@ -57,8 +57,8 @@ variable "deploy_monitoring" {
   default     = true
 }
 
-variable "deploy_rind" {
-  description = "Deploy RIND via Helm chart (set false if deploying manually)"
+variable "enable_gp3_storageclass" {
+  description = "Create the gp3 StorageClass (consumed by rind, Loki, Tempo)"
   type        = bool
   default     = true
 }

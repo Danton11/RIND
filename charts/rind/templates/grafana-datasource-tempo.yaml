@@ -1,0 +1,28 @@
+{{- if and .Values.grafanaSidecar.tempo .Values.tracing.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rind.fullname" . }}-tempo-datasource
+  namespace: monitoring
+  labels:
+    grafana_datasource: "1"
+    {{- include "rind.labels" . | nindent 4 }}
+data:
+  tempo-datasource.yaml: |
+    apiVersion: 1
+    datasources:
+    - name: Tempo
+      type: tempo
+      uid: tempo
+      url: http://tempo.monitoring.svc.cluster.local:3200
+      access: proxy
+      isDefault: false
+      jsonData:
+        tracesToLogsV2:
+          datasourceUid: loki
+          filterByTraceID: true
+        tracesToMetrics:
+          datasourceUid: prometheus
+        nodeGraph:
+          enabled: true
+{{- end }}

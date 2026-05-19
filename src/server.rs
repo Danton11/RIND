@@ -77,22 +77,23 @@ pub async fn run(
     });
 
     // Handle packets from the channel
-    let mut active_handlers = 0u64;
+    let mut _active_handlers = 0u64;
     while let Some((packet, addr)) = rx.recv().await {
         let socket_clone = Arc::clone(&socket);
         let store_clone = Arc::clone(&store);
         let metrics_clone = Arc::clone(&metrics_registry);
         let instance_id_clone = instance_id.clone();
 
-        active_handlers += 1;
-        let handler_id = active_handlers;
+        _active_handlers += 1;
 
         tokio::spawn(async move {
             let handler_span = span!(
-                Level::DEBUG,
-                "packet_handler",
+                Level::INFO,
+                "dns_query",
                 client_addr = %addr,
-                handler_id = handler_id,
+                query_name = tracing::field::Empty,
+                query_type = tracing::field::Empty,
+                response_code = tracing::field::Empty,
                 instance_id = %instance_id_clone
             );
 
@@ -160,6 +161,9 @@ async fn handle_packet(
                 ("UNKNOWN", "".to_string(), 0)
             };
 
+            tracing::Span::current().record("query_name", query_name.as_str());
+            tracing::Span::current().record("query_type", query_type);
+
             debug!(
                 client_addr = %addr,
                 query_id = query_id,
@@ -199,16 +203,6 @@ async fn handle_packet(
             let processing_duration = start_time.elapsed();
             let processing_time_ms = processing_duration.as_millis() as f64;
 
-            // Record query processing time in metrics
-            {
-                let metrics = metrics_registry.read().await;
-                metrics
-                    .dns_metrics()
-                    .query_duration
-                    .with_label_values(&[query_type, &instance_id])
-                    .observe(processing_duration.as_secs_f64());
-            }
-
             // Map response code to string for logging and metrics
             let response_code_str = match response_code {
                 0 => "NOERROR",
@@ -219,17 +213,22 @@ async fn handle_packet(
                 5 => "REFUSED",
                 _ => "OTHER",
             };
+            tracing::Span::current().record("response_code", response_code_str);
 
-            // Track response codes in metrics
+            // Track response codes and duration in metrics
             {
                 let metrics = metrics_registry.read().await;
+                metrics
+                    .dns_metrics()
+                    .query_duration
+                    .with_label_values(&[query_type, &instance_id])
+                    .observe(processing_duration.as_secs_f64());
                 metrics
                     .dns_metrics()
                     .responses_total
                     .with_label_values(&[response_code_str, &instance_id])
                     .inc();
 
-                // Track specific error types
                 match response_code {
                     3 => metrics.dns_metrics().nxdomain_total.inc(),
                     2 => metrics.dns_metrics().servfail_total.inc(),

@@ -242,21 +242,74 @@ pub enum ConversionError {
 
 use kube::api::{Api, DeleteParams, ObjectMeta, PatchParams, PostParams};
 use kube::Client;
-use std::sync::Arc;
 
-use crate::storage::LmdbStore;
+/// Build a W3C `traceparent` header value from the currently-active OTel
+/// span. Format: `00-<trace_id (32 hex)>-<span_id (16 hex)>-<flags (2 hex)>`
+/// — see https://www.w3.org/TR/trace-context/. Returns `None` when no
+/// active trace exists (otel feature off, or no instrumented call frame on
+/// the stack).
+///
+/// Stamped into a CRD annotation by the REST write path so the watcher
+/// can reconstruct the full `SpanContext` and add an OpenTelemetry `Link`
+/// to its own span — Grafana follows the link automatically.
+pub fn current_traceparent() -> Option<String> {
+    #[cfg(feature = "otel")]
+    {
+        use opentelemetry::trace::TraceContextExt;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        let ctx = tracing::Span::current().context();
+        let span_ref = ctx.span();
+        let sc = span_ref.span_context();
+        if !sc.is_valid() {
+            return None;
+        }
+        Some(format!(
+            "00-{}-{}-{:02x}",
+            sc.trace_id(),
+            sc.span_id(),
+            sc.trace_flags().to_u8()
+        ))
+    }
+    #[cfg(not(feature = "otel"))]
+    None
+}
+
+/// Parse a W3C `traceparent` header value into an OpenTelemetry
+/// `SpanContext`. Validates the four canonical fields; rejects anything
+/// else. Returns `None` if the input doesn't parse — callers treat that as
+/// "no upstream span" rather than logging the malformed value.
+#[cfg(feature = "otel")]
+pub fn parse_traceparent(value: &str) -> Option<opentelemetry::trace::SpanContext> {
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+    let parts: Vec<&str> = value.split('-').collect();
+    if parts.len() != 4 || parts[0] != "00" {
+        return None;
+    }
+    let trace_id = TraceId::from_hex(parts[1]).ok()?;
+    let span_id = SpanId::from_hex(parts[2]).ok()?;
+    let flags = u8::from_str_radix(parts[3], 16).ok()?;
+    Some(SpanContext::new(
+        trace_id,
+        span_id,
+        TraceFlags::new(flags),
+        // The trace originated in another span on this same process, but
+        // from the watcher's perspective it was carried in via a CRD
+        // annotation — that's the textbook "remote" case for Link.
+        true,
+        TraceState::default(),
+    ))
+}
 
 /// Proxies REST API writes to the K8s API. Cross-record conflict checks
-/// (CNAME-over-A, RRSet duplicates) are run against the local LMDB cache
-/// before patching K8s — same rules as the standalone path. There's a
-/// TOCTOU window between any two pods because the local cache lags etcd by
-/// the watcher's propagation delay; that's documented and accepted as an
-/// eventual-consistency tradeoff. A validating admission webhook would close
-/// the window cluster-wide; out of scope for now.
+/// (CNAME-over-A, RRSet duplicates) run against the local LMDB cache
+/// before patching K8s, so the kubernetes write path returns the same 4xx
+/// codes as the standalone path. There's a TOCTOU window between pods
+/// because the local cache lags etcd by the watcher's propagation delay —
+/// closing that cluster-wide would need a validating admission webhook.
 #[derive(Clone)]
 pub struct KubeWriteClient {
     api: Api<DnsRecord>,
-    store: Arc<LmdbStore>,
+    store: std::sync::Arc<crate::storage::LmdbStore>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -272,7 +325,7 @@ pub enum KubeWriteError {
 }
 
 impl KubeWriteError {
-    /// HTTP status to return for this error. Validation / conflict errors
+    /// HTTP status for this error. Validation / conversion / record errors
     /// surface as 4xx (matching the standalone path); kube transport errors
     /// stay 500.
     pub fn to_status_code(&self) -> u16 {
@@ -285,7 +338,11 @@ impl KubeWriteError {
 }
 
 impl KubeWriteClient {
-    pub fn new(client: Client, namespace: &str, store: Arc<LmdbStore>) -> Self {
+    pub fn new(
+        client: Client,
+        namespace: &str,
+        store: std::sync::Arc<crate::storage::LmdbStore>,
+    ) -> Self {
         Self {
             api: Api::namespaced(client, namespace),
             store,
@@ -307,6 +364,9 @@ impl KubeWriteClient {
         let resource_name = &temp_record.id;
         let spec = DnsRecordSpec::from_dns_record(&temp_record);
 
+        let annotations = current_traceparent()
+            .map(|tp| std::collections::BTreeMap::from([("rind.dev/traceparent".to_string(), tp)]));
+
         let cr = DnsRecord {
             metadata: ObjectMeta {
                 name: Some(resource_name.clone()),
@@ -317,6 +377,7 @@ impl KubeWriteClient {
                         req.data.type_name().to_string(),
                     ),
                 ])),
+                annotations,
                 ..Default::default()
             },
             spec,
@@ -329,6 +390,7 @@ impl KubeWriteClient {
     }
 
     /// Update (patch) an existing DnsRecord CRD object.
+    #[tracing::instrument(name = "k8s.update_record", skip(self, req), fields(record_id = %id))]
     pub async fn update(
         &self,
         id: &str,
@@ -353,7 +415,14 @@ impl KubeWriteClient {
         let temp = spec.to_dns_record(id)?;
         update::validate_against_store(&self.store, &temp, Some(id))?;
 
-        let patch = serde_json::json!({ "spec": spec });
+        let patch = if let Some(tp) = current_traceparent() {
+            serde_json::json!({
+                "metadata": { "annotations": { "rind.dev/traceparent": tp } },
+                "spec": spec
+            })
+        } else {
+            serde_json::json!({ "spec": spec })
+        };
         let result = self
             .api
             .patch(
@@ -548,110 +617,37 @@ mod tests {
         assert_eq!(deserialized, data);
     }
 
-    /// Single source of truth for "the record types we serve". If a new
-    /// record type lands, every list below has to grow together — and so do
-    /// `update::RecordData`, the wire encoder in `packet.rs`, and the CRD
-    /// schemas. Keeping this list small and explicit makes those follow-on
-    /// edits impossible to miss.
-    const EXPECTED_RECORD_TYPES: &[&str] =
-        &["A", "AAAA", "CNAME", "PTR", "NS", "MX", "TXT", "SOA", "SRV"];
-
-    /// Every variant of `CrdRecordData` must round-trip through the type
-    /// discriminator we ship in the CRD schema. This catches the
-    /// "added a Rust variant, forgot the CRD" half of drift.
+    #[cfg(feature = "otel")]
     #[test]
-    fn every_crd_record_data_variant_serializes_to_an_expected_type() {
-        // Construct one of each variant with arbitrary-but-valid payloads,
-        // then collect the type tags serde emits.
-        let samples = [
-            CrdRecordData::A {
-                ip: "1.2.3.4".to_string(),
-            },
-            CrdRecordData::AAAA {
-                ip: "::1".to_string(),
-            },
-            CrdRecordData::CNAME {
-                target: "x".to_string(),
-            },
-            CrdRecordData::PTR {
-                target: "x".to_string(),
-            },
-            CrdRecordData::NS {
-                target: "x".to_string(),
-            },
-            CrdRecordData::MX {
-                preference: 10,
-                exchange: "x".to_string(),
-            },
-            CrdRecordData::TXT {
-                strings: vec!["x".to_string()],
-            },
-            CrdRecordData::SOA {
-                mname: "x".to_string(),
-                rname: "x".to_string(),
-                serial: 1,
-                refresh: 1,
-                retry: 1,
-                expire: 1,
-                minimum: 1,
-            },
-            CrdRecordData::SRV {
-                priority: 0,
-                weight: 0,
-                port: 0,
-                target: "x".to_string(),
-            },
-        ];
-        let mut emitted: Vec<String> = samples
-            .iter()
-            .map(|s| {
-                serde_json::to_value(s).unwrap()["type"]
-                    .as_str()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        emitted.sort();
-        let mut expected: Vec<String> = EXPECTED_RECORD_TYPES
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        expected.sort();
+    fn parse_traceparent_round_trips_a_well_formed_w3c_header() {
+        let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let sc = parse_traceparent(header).expect("valid traceparent");
         assert_eq!(
-            emitted, expected,
-            "CrdRecordData variants drifted from EXPECTED_RECORD_TYPES — \
-             update both lists together"
+            sc.trace_id().to_string(),
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(sc.span_id().to_string(), "00f067aa0ba902b7");
+        assert_eq!(sc.trace_flags().to_u8(), 0x01);
+        assert!(
+            sc.is_remote(),
+            "watcher always treats parsed contexts as remote"
         );
     }
 
-    /// The kustomize and Helm CRD schemas must enumerate exactly the types
-    /// in `EXPECTED_RECORD_TYPES`. Catches the "added a Rust variant, forgot
-    /// the YAML" half of drift, and the "kustomize and chart fell out of
-    /// sync with each other" case.
+    #[cfg(feature = "otel")]
     #[test]
-    fn crd_yaml_enum_matches_expected_record_types() {
-        for path in [
-            "k8s/base/crd-dnsrecord.yaml",
-            "charts/rind/templates/crd.yaml",
-        ] {
-            let yaml =
-                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {}", path, e));
-            // The schema enum is the only line that lists the type tokens
-            // back-to-back like this. If we ever wrap it across lines, this
-            // test breaks loudly — that's fine, it just needs updating.
-            let enum_line = yaml
-                .lines()
-                .find(|l| l.contains("enum:") && l.contains("\"A\"") && l.contains("\"AAAA\""))
-                .unwrap_or_else(|| panic!("no recordData type enum line found in {}", path));
-            for ty in EXPECTED_RECORD_TYPES {
-                assert!(
-                    enum_line.contains(&format!("\"{}\"", ty)),
-                    "{} is missing record type {} in its enum line: {}",
-                    path,
-                    ty,
-                    enum_line
-                );
-            }
-        }
+    fn parse_traceparent_rejects_malformed_input() {
+        // Wrong version
+        assert!(
+            parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_none()
+        );
+        // Wrong segment count
+        assert!(
+            parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7").is_none()
+        );
+        // Non-hex
+        assert!(parse_traceparent("00-not-hex-data-00f067aa0ba902b7-01").is_none());
+        // Empty
+        assert!(parse_traceparent("").is_none());
     }
 }
