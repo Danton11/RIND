@@ -29,13 +29,13 @@ cargo bench --bench dns_benchmarks            # criterion benches
 - `integration_tests.rs` — end-to-end through a real in-process RIND
   instance via `common::harness::TestHarness` (ephemeral DNS + REST ports,
   fresh LMDB tempdir). Runs in ~1s, no `#[ignore]`, no docker. Includes
-  `/health` readiness-gating tests that flip the `ready` flag the harness
+  `/readyz` readiness-gating tests that flip the `ready` flag the harness
   exposes.
 
 ### Kubernetes-feature tests (built only with `--features kubernetes`)
 - `src/crd.rs` — `CrdRecordData` ↔ `RecordData` round-trips for all 9
   record types, plus drift tests asserting `EXPECTED_RECORD_TYPES` matches
-  both the Rust enum and the YAML CRD schemas (kustomize and Helm).
+  both the Rust enum and the YAML CRD schemas (generated and Helm).
 - `src/update.rs::validate_against_store_tests` — the shared validator
   used by both the standalone CRUD path and the kubernetes REST shim
   (singleton dup, RRSet rules, CNAME exclusivity, `exclude_id` semantics).

@@ -87,7 +87,7 @@ jobs:
         run: terraform validate
 
   manifests:
-    name: K8s manifests (kustomize + helm)
+    name: K8s manifests (helm)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,27 +106,22 @@ jobs:
         run: helm lint charts/rind
 
       # `kubeconform` validates against the upstream OpenAPI schemas. The
-      # DnsRecord CRD isn't in those schemas, so we skip its instances and
-      # let the kustomize/helm step below cover the CRD itself.
-      - name: Helm template + kubeconform
+      # DnsRecord CRD isn't in those schemas, so we skip its instances.
+      - name: Helm template default + kubeconform
         run: |
           helm template rind charts/rind \
             | kubeconform -strict -summary -skip DnsRecord -ignore-missing-schemas
 
-      - name: Kustomize render base
-        run: kubectl kustomize k8s/base/ > /tmp/base.yaml && head -1 /tmp/base.yaml
-
-      - name: Kustomize render k3d overlay + kubeconform
+      - name: Helm template k3d values + kubeconform
         run: |
-          kubectl kustomize k8s/overlays/k3d/ \
+          helm template rind charts/rind -f charts/rind/values-k3d.yaml \
             | kubeconform -strict -summary -skip DnsRecord -ignore-missing-schemas
 
-      # The EKS overlay intentionally references a placeholder ECR image
-      # that's rewritten at deploy time by scripts/eks-setup.sh. We still
-      # validate that the rendered YAML is structurally well-formed.
-      - name: Kustomize render eks overlay (structural only)
+      # EKS values reference a placeholder ECR image rewritten by
+      # scripts/eks-setup.sh at deploy time. Structural-only check.
+      - name: Helm template eks values + kubeconform (structural)
         run: |
-          kubectl kustomize k8s/overlays/eks/ \
+          helm template rind charts/rind -f charts/rind/values-eks.yaml \
             | kubeconform -summary -skip DnsRecord -ignore-missing-schemas
 
   k3d-smoke:
@@ -154,7 +149,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          build-args: FEATURES=kubernetes
+          build-args: FEATURES=kubernetes,otel
           tags: rind:k8s
           load: true
           cache-from: type=gha,scope=rind-k8s
@@ -183,15 +178,23 @@ jobs:
       - name: dig all 9 record types
         run: |
           set -e
+          # Queries are balanced across pods that sync independently, so wait
+          # for a run of matching answers rather than trusting a single one.
           assert_resolves() {
             local name="$1" qtype="$2" expected="$3"
-            local actual
-            actual=$(dig @localhost -p 30053 "$name" "$qtype" +short)
-            if [[ "$actual" != *"$expected"* ]]; then
-              echo "FAIL $qtype $name: expected '$expected', got '$actual'" >&2
-              exit 1
-            fi
-            echo "OK   $qtype $name -> $actual"
+            local actual="" streak=0
+            for _ in $(seq 1 100); do
+              actual=$(dig @localhost -p 30053 "$name" "$qtype" +short +time=1 +tries=1 || true)
+              if [[ "$actual" == *"$expected"* ]]; then
+                streak=$((streak + 1))
+                [ "$streak" -ge 10 ] && { echo "OK   $qtype $name -> $actual"; return; }
+              else
+                streak=0
+                sleep 0.2
+              fi
+            done
+            echo "FAIL $qtype $name: expected '$expected', got '$actual'" >&2
+            exit 1
           }
           assert_resolves www.example.com           A     "10.0.1.50"
           assert_resolves api.example.com           A     "10.0.1.100"
@@ -214,20 +217,22 @@ jobs:
           id=$(jq -r '.data.id' /tmp/post.json)
           echo "created id=$id"
 
+          # Wait for every pod to pick it up. The conflict check below runs
+          # against the receiving pod's local cache.
+          streak=0
+          for _ in $(seq 1 100); do
+            actual=$(dig @localhost -p 30053 smoke.example.com +short +time=1 +tries=1 || true)
+            if [ "$actual" = "203.0.113.99" ]; then streak=$((streak + 1)); else streak=0; sleep 0.2; fi
+            [ "$streak" -ge 10 ] && break
+          done
+          [ "$streak" -ge 10 ] || { echo "dig got '$actual'" >&2; exit 1; }
+
           # CNAME-over-A must 409 (validates the kubernetes-mode RRset shim)
           status=$(curl -sS -o /tmp/conflict.json -w '%{http_code}' \
             -X POST http://localhost:30080/records \
             -H 'Content-Type: application/json' \
             -d '{"name":"smoke.example.com","type":"CNAME","target":"foo.test"}')
           [ "$status" = "409" ] || { echo "conflict status=$status (expected 409)" >&2; cat /tmp/conflict.json; exit 1; }
-
-          # Wait for watcher propagation, then dig
-          for _ in $(seq 1 10); do
-            actual=$(dig @localhost -p 30053 smoke.example.com +short)
-            [ "$actual" = "203.0.113.99" ] && break
-            sleep 1
-          done
-          [ "$actual" = "203.0.113.99" ] || { echo "dig got '$actual'" >&2; exit 1; }
 
           # Delete -> NXDOMAIN
           status=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
@@ -240,10 +245,10 @@ jobs:
           done
           [ "$rc" = "NXDOMAIN" ] || { echo "expected NXDOMAIN after delete, got $rc" >&2; exit 1; }
 
-      - name: /health returns ready
+      - name: /readyz returns pass
         run: |
-          body=$(curl -sS http://localhost:30080/health)
-          echo "$body" | jq -e '.ready == true' >/dev/null
+          body=$(curl -sS http://localhost:30080/readyz)
+          echo "$body" | jq -e '.status == "pass"' >/dev/null
 
       - name: Diagnostics on failure
         if: failure()

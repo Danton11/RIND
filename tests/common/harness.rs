@@ -54,13 +54,13 @@ impl TestHarness {
         }
     }
 
-    /// Hit `GET /health`. Returned for `.status()` / `.json()` inspection.
+    /// Hit `GET /readyz`. Returned for `.status()` / `.json()` inspection.
     pub async fn health(&self) -> reqwest::Response {
         self.http
-            .get(format!("{}/health", self.api_base))
+            .get(format!("{}/readyz", self.api_base))
             .send()
             .await
-            .expect("GET /health")
+            .expect("GET /readyz")
     }
 
     /// POST /records with an arbitrary JSON body. Returns the raw response so

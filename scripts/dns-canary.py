@@ -315,6 +315,27 @@ class DNSCanary:
             logger.debug(f"API CRUD test failed: {e}")
             return False, response_time
 
+    def _poll_until(self, url, expected_status, label, max_wait=5.0, interval=0.2):
+        """Poll a GET endpoint until the expected status code or timeout.
+
+        In kubernetes mode, writes go through the K8s API and the CRD watcher
+        syncs them to LMDB asynchronously. With multiple pods behind a
+        load-balanced service, the request may hit a pod whose watcher
+        hasn't received the event yet. 5s accommodates the worst case.
+        """
+        deadline = time.time() + max_wait
+        while True:
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == expected_status:
+                return resp
+            if time.time() >= deadline:
+                logger.warning(
+                    f"{label}: expected {expected_status}, got {resp.status_code} "
+                    f"after {max_wait}s"
+                )
+                return resp
+            time.sleep(interval)
+
     def _crud_cycle_for_type(self, list_url, record_type, variant):
         """Create/read/update/delete a single record of the given type."""
         test_record_name = f"canary-test-{int(time.time() * 1000)}-{variant['name_suffix']}"
@@ -344,10 +365,11 @@ class DNSCanary:
         record_id = created_record['data']['id']
         get_url = f"http://{self.api_server}:{self.api_port}/records/{record_id}"
 
-        # GET by id
-        get_response = requests.get(get_url, timeout=5)
+        # GET by id (poll for eventual consistency)
+        get_response = self._poll_until(
+            get_url, 200, f"Get {record_type} record"
+        )
         if get_response.status_code != 200:
-            logger.warning(f"Get {record_type} record failed: {get_response.status_code}")
             return False
 
         # PUT — swap in new rdata via the nested `data` field so we exercise
@@ -372,12 +394,11 @@ class DNSCanary:
             logger.warning(f"Delete {record_type} record failed: {delete_response.status_code}")
             return False
 
-        # Verify gone
-        verify_response = requests.get(get_url, timeout=5)
+        # Verify gone (poll for eventual consistency)
+        verify_response = self._poll_until(
+            get_url, 404, f"{record_type} deletion verification"
+        )
         if verify_response.status_code != 404:
-            logger.warning(
-                f"{record_type} deletion verification failed: {verify_response.status_code}"
-            )
             return False
 
         return True

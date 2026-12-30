@@ -6,4 +6,3 @@ node_desired_count = 3
 node_min_count     = 2
 node_max_count     = 5
 deploy_monitoring  = true
-deploy_rind        = true

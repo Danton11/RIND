@@ -2,64 +2,162 @@
 
 ## [Unreleased]
 
-- `GET /health` returns `{"ready": <bool>}` and gates the kubelet
-  readiness probe. Standalone instances are ready as soon as LMDB opens;
-  kubernetes-mode instances stay 503 until the CRD watcher's first full
-  sync completes, so fresh pods don't serve NXDOMAIN before their cache
-  catches up. Liveness stays a TCP probe so transient etcd failures
-  don't restart-loop a healthy process.
-- Pods run hardened by default: `runAsNonRoot` UID 65532 (pinned in the
-  Dockerfile), `readOnlyRootFilesystem`, all capabilities dropped,
-  `allowPrivilegeEscalation: false`, `seccompProfile: RuntimeDefault`.
-  RBAC is a namespaced `Role`/`RoleBinding` (was a cluster-wide
-  `ClusterRole`); the unused `coordination.k8s.io/leases` rule was
-  dropped. Kubernetes-mode REST writes go through a shared
-  `validate_against_store` that mirrors the standalone RRSet rules — so
-  CNAME-over-A in kubernetes mode now returns 409 instead of 500.
-- CI gained three jobs alongside the existing rust check: a `shellcheck`
-  pass over the project's owned scripts plus the migrate-to-crd fixture
-  test, a `manifests` job that runs `helm lint`, `helm template |
-  kubeconform`, and `kustomize | kubeconform` on the base + k3d + eks
-  overlays, and a `k3d-smoke` job that brings up a real cluster, applies
-  the sample CRDs, and asserts dig answers for all 9 record types plus a
-  REST CRUD roundtrip. The rust job now also runs clippy + tests with
-  the `kubernetes` feature flag enabled.
-- `scripts/ci-local.sh` runs the same checks locally, with `rust`,
-  `shellcheck`, `manifests`, `smoke`, and `all` subcommands. The smoke
-  subcommand reuses an existing k3d cluster when one's up.
-  `scripts/install-prereqs.sh` now also installs `helm`, `shellcheck`,
-  and `jq`, and mentions `act` as an optional install for editing the
-  workflow YAML.
-- Kubernetes-native operating mode behind a `kubernetes` cargo feature.
-  `RIND_MODE=kubernetes` switches the instance from LMDB-as-source-of-truth
-  to a CRD-watcher model: each pod watches the `dns.rind.dev/v1alpha1`
-  `DnsRecord` CRD, syncs records into a local LMDB cache (full LIST on
-  startup, incremental watch + 5-min periodic resync afterward), and
-  proxies REST writes to the K8s API instead of writing LMDB directly. DNS
-  reads stay against local LMDB so the K8s API isn't in the query hot
-  path. The watcher patches `.status.synced` after each sync so
-  `kubectl get dnsrecords` shows reconciliation state. If the watcher
-  exits unrecoverably, the process exits with code 1 so the kubelet
-  restarts the pod with a clean state.
-- `k8s/` ships kustomize manifests (CRD, RBAC, Deployment, Services,
-  ConfigMap) with a shared `base` and `overlays/k3d` + `overlays/eks`.
-  `charts/rind` is the Helm equivalent for chart-based installs, with
-  `values-k3d.yaml` / `values-eks.yaml` defaults. `terraform/` provisions
-  the EKS cluster, ECR repo, IAM, and EBS CSI prerequisites, with
-  `environments/dev.tfvars` and `environments/prod.tfvars` separating
-  cluster sizes. `scripts/k3d-setup.sh` brings up a local k3d cluster end
-  to end (cluster → image build with `--build-arg FEATURES=kubernetes` →
-  import → kustomize apply); `scripts/eks-setup.sh` is the EKS analogue.
-  `scripts/migrate-to-crd.sh` exports a standalone LMDB into a YAML
-  bundle of `DnsRecord` objects for migration. `docker/Dockerfile` now
-  takes a `FEATURES` build arg so the same Dockerfile produces the
-  standalone or kubernetes-feature image without duplication.
-- `SOA` and `SRV` record types are now served end-to-end. REST accepts the
-  full RFC 1035 §3.3.13 SOA tuple (`mname`, `rname`, `serial`, `refresh`,
-  `retry`, `expire`, `minimum`) and the RFC 2782 SRV tuple (`priority`,
-  `weight`, `port`, `target`). SOA is enforced as a singleton per name;
-  SRV is an RRSet, so multiple records at the same owner name coexist and
-  all return in a single answer section.
+### REST framework + health probes (breaking)
+
+- REST API migrated from `warp` to `axum 0.8`. Handlers are cleaner but
+  axum's defaults differ from warp's in one user-visible way: requests
+  with malformed JSON bodies (e.g. unparseable IP, missing required
+  field) now return **422 Unprocessable Entity** instead of **400 Bad
+  Request**. Same body shape, different status code.
+- Health probe surface split into three endpoints: `GET /healthz` (process
+  alive — always pass while the binary's running), `GET /readyz`
+  (drillable readiness with `lmdb`, `watcher_sync`, `ready_flag` sub-
+  checks), `GET /livez` (same as /healthz today; separate route so we
+  can diverge later). The old `GET /health` route is removed. Helm chart
+  probes updated; if you depend on a non-chart deployment, repoint
+  `readinessProbe.httpGet.path: /readyz` and `livenessProbe: /livez`.
+
+### OpenTelemetry distributed tracing
+
+- New `otel` cargo feature pulls in `opentelemetry 0.27` + OTLP/HTTP +
+  `tracing-opentelemetry`. Off by default; opt in with
+  `cargo build --features otel`.
+- Activates only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (Tempo, Grafana
+  Cloud, etc.). Filtered to `rind=trace` so kube-rs internal noise stays
+  out of the trace export.
+- `#[instrument]` annotations on the HTTP handlers (axum), LMDB
+  read/write operations, and the CRD watcher's event loop, so traces
+  cover the full read and write paths.
+- Trace propagation through CRDs: REST PUT/POST writes stamp a W3C
+  `traceparent` header into the CRD's `rind.dev/traceparent`
+  annotation (was the trace-id-only `rind.dev/trace-id`). The watcher
+  parses the full `SpanContext` back and adds an OpenTelemetry `Link`
+  to its own span, so Grafana navigates between the API trace and the
+  watcher trace automatically. The trace_id is also kept as an
+  `origin_trace_id` field on the span for log search.
+
+### Kubernetes deployment: helm-only, StatefulSet for persistence
+
+- Kustomize manifests deleted. `k8s/base/` and `k8s/overlays/` are gone;
+  the Helm chart at `charts/rind/` is the only deployment path. The
+  chart now supplies `values-k3d.yaml` and `values-eks.yaml` overlays
+  in place of kustomize overlays.
+- When `persistence.enabled=true` (EKS default), the chart renders a
+  `StatefulSet` with `volumeClaimTemplates` and
+  `persistentVolumeClaimRetentionPolicy: { whenDeleted: Delete,
+  whenScaled: Delete }` — so scale-down doesn't leak EBS volumes.
+  Persistence off leaves it as a `Deployment` with `emptyDir`.
+- Persistent volume size raised from 1Gi to 10Gi: 1Gi was below LMDB's
+  default 1 GiB map size. Existing StatefulSets need their PVCs resized and
+  the StatefulSet recreated (`--cascade=orphan`) before `helm upgrade`.
+- gp3 `StorageClass` moved out of the rind chart into terraform
+  (`terraform/storageclass.tf`) so Loki, Tempo, and other consumers
+  don't depend on the rind chart being installed first.
+- Grafana datasource and dashboard ConfigMaps are now gated on dedicated
+  `grafanaSidecar.{loki,tempo,dashboards}` values (was coupled to
+  `metrics.serviceMonitor.enabled`). The Loki datasource emits
+  `derivedFields` so clicking a log line in Grafana jumps to the
+  matching Tempo trace.
+- Canary container gets a minimal hardened security context (drop ALL
+  caps, no privilege escalation, RuntimeDefault seccomp). Probe
+  `initialDelaySeconds` raised to 30s to cover `pip install requests`
+  on container start.
+
+### CRD watcher fixes
+
+- The watcher no longer exits on a kube API error. Previously one failed
+  initial list (e.g. 429 just after the CRD is installed) or one watch error
+  stopped it for good, and the pod kept serving an empty or stale cache.
+- `/readyz` fails in kubernetes mode until the first sync completes.
+- Full syncs remove cached records whose CRD no longer exists, so a delete
+  missed while disconnected is not served forever.
+- `.status.lastSyncedAt` is populated (it was sent as `last_synced_at` and
+  dropped by the API server) and patched once per spec revision.
+- SRV queries are labelled `SRV` in metrics instead of `OTHER`.
+
+### Graceful shutdown
+
+- Process now installs a SIGTERM/SIGINT handler. On signal: flip
+  `ready_flag` to false (so `/readyz` reports fail and the kubelet
+  removes the pod from rotation), sleep `RIND_SHUTDOWN_DRAIN_SECS`
+  (default 10), abort the listener tasks, and flush OTel spans before
+  exit. Previously the binary just waited on the DNS task and never
+  flushed.
+
+### Terraform
+
+- EBS CSI driver enabled via the EKS module with an IRSA role
+  (`aws_iam_role.ebs_csi`) bound to the `ebs-csi-controller-sa`
+  service account. Addon depends on the node group so the controller
+  has somewhere to land.
+- gp3 StorageClass deployed via `kubectl_manifest` (`enable_gp3_storageclass`
+  variable, default true).
+- Tempo + Promtail Helm releases. All chart versions pinned in both
+  `terraform/helm.tf` and `k8s/monitoring/install.sh` (kube-prometheus-stack,
+  Loki, Promtail, Tempo). The two install paths must stay in sync.
+- IAM least-privilege: the AWS Load Balancer Controller role now binds
+  the policy AWS publishes for it (pinned to v2.7.1) instead of
+  `ElasticLoadBalancingFullAccess` + `AmazonEC2FullAccess`. The latter
+  let the controller terminate arbitrary EC2 instances.
+- `null_resource.push_image` and `helm_release.rind` removed from
+  terraform. Image push and chart install are owned by
+  `scripts/eks-setup.sh` so terraform stops needing a working docker
+  daemon and ECR credentials at `apply` time. Single source of truth.
+- Speculative `aws_iam_role.rind` (added "for future S3 backup")
+  deleted. Re-add when the second caller shows up.
+
+### Local CI
+
+- `scripts/ci-local.sh` smoke step now hits `/readyz` with the new
+  body shape (`status: "pass"`). Tests updated to assert 422 instead
+  of 400 on malformed JSON bodies.
+- `scripts/k3d-setup.sh` and `scripts/eks-setup.sh` detect whether
+  rind is a `Deployment` or `StatefulSet` and run `rollout restart`
+  against whichever exists. Previously hardcoded the wrong kind for
+  the EKS path.
+- `scripts/push-image.sh` builds with `kubernetes,otel` features (was
+  `kubernetes` only) and now uses the same kind-detection for rollout
+  restart. `scripts/eks-setup.sh::build_and_push` delegates to it so
+  the build/push logic lives in one place.
+
+### Kubernetes-Native Operation
+
+RIND can now run on Kubernetes with etcd as the authoritative store and LMDB
+as a local cache. All pods are equal — no leader/follower needed.
+
+- **DnsRecord CRD** (`dns.rind.dev/v1alpha1`) — declare DNS records as K8s
+  objects. Supports A, AAAA, CNAME, PTR, NS, MX, TXT with OpenAPI validation.
+- **CRD watcher** (`src/watcher.rs`) — each pod watches the CRD via the K8s
+  API and syncs records to its local LMDB. LIST on startup, incremental
+  watch afterward, periodic full resync every 5min as a safety net.
+- **REST API write shim** — in kubernetes mode, POST/PUT/DELETE proxy to the
+  K8s API instead of writing LMDB directly. GET still reads from local LMDB.
+- **Status subresource** — the watcher patches `.status.synced=true` and
+  `.status.lastSyncedAt` after each successful sync, visible via
+  `kubectl get dnsrecords`.
+- **`RIND_MODE` env var** — `standalone` (default, backward-compatible) or
+  `kubernetes`. Controlled via ConfigMap in K8s deployments.
+- **Feature-gated build** — `cargo build --features kubernetes` adds kube-rs
+  dependencies (~20MB). Without the feature, the binary is unchanged.
+- **Kustomize manifests** (`k8s/`) — shared base + overlays for k3d (local)
+  and EKS (production). Includes CRD, RBAC, Deployment, Services, ConfigMap.
+- **k3d setup script** — `scripts/k3d-setup.sh` creates a local cluster,
+  builds the image, imports it, and applies manifests.
+- **EKS setup script** — `scripts/eks-setup.sh` creates an EKS cluster, ECR
+  repo, pushes the image, installs EBS CSI, and deploys.
+- **Migration script** — `scripts/migrate-to-crd.sh` exports standalone LMDB
+  records to CRD YAML for migration to kubernetes mode.
+- **Monitoring on K8s** — Prometheus + Grafana + Loki deployed via Helm with
+  declarative values files (`k8s/monitoring/`). ServiceMonitors for RIND and
+  canary. Dashboards auto-loaded via sidecar ConfigMap.
+- **DNS canary on K8s** — runs as a pod, continuously tests DNS resolution and
+  full CRUD cycles. Uses poll-based verification for eventual consistency.
+- **HPA support** — tested autoscaling 2→4+ pods under CPU load.
+- **Dockerfile** — accepts `--build-arg FEATURES=kubernetes` for conditional
+  compilation. `imagePullPolicy: Never` in k3d overlay for imported images.
+
+### Previous (LMDB migration)
+
 - New `LmdbStore::put_records_batch(&[DnsRecord])` writes N records in one
   `RwTxn` and commits once. Each record still produces its own version bump
   and changelog entry, so the log stays one-entry-per-mutation — but the

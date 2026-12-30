@@ -1,6 +1,6 @@
 # Default values for RIND DNS server Helm chart.
 
-replicaCount: 2
+replicaCount: 3
 
 image:
   repository: rind
@@ -34,7 +34,8 @@ service:
     port: 80
     # nodePort: 30080
     annotations: {}
-  # `metrics.port` derived from `config.metricsPort` to avoid drift
+  metrics:
+    port: 9090
 
 # Pod resources
 resources:
@@ -48,15 +49,16 @@ resources:
 # Horizontal Pod Autoscaler
 autoscaling:
   enabled: false
-  minReplicas: 2
+  minReplicas: 3
   maxReplicas: 10
   targetCPUUtilizationPercentage: 50
 
-# LMDB is a per-pod cache populated from etcd on startup, so each pod uses an
-# emptyDir. Persistent per-pod volumes would require a StatefulSet conversion
-# (volumeClaimTemplates) — tracked as future work; not needed for correctness
-# since etcd is the source of truth and initial sync is fast.
-
+# Persistent storage for LMDB (recommended for EKS, optional for k3d)
+persistence:
+  enabled: false
+  storageClass: ""
+  size: 10Gi  # must exceed the 1 GiB LMDB map size
+  accessMode: ReadWriteOnce
 
 # ServiceAccount and RBAC
 serviceAccount:
@@ -89,19 +91,41 @@ metrics:
     enabled: false
     interval: 10s
 
-# Probes. Readiness hits /health which returns 503 until the CRD watcher's
-# initial sync completes — so fresh pods don't accept DNS traffic before LMDB
-# is caught up. Liveness stays as a plain TCP check on the API port so a
-# transiently-unhealthy etcd doesn't trigger a pod restart loop.
+# OpenTelemetry distributed tracing
+tracing:
+  enabled: false
+  otlpEndpoint: "http://tempo.monitoring.svc.cluster.local:4318"
+
+# Grafana sidecar provisioning. The chart drops ConfigMaps into
+# `monitoring` (the namespace where kube-prometheus-stack runs Grafana) with
+# the labels the sidecar watches. Each piece is gated independently so a
+# deployment can opt into metrics scraping without provisioning Loki, or
+# vice-versa.
+grafanaSidecar:
+  loki: false       # Loki datasource ConfigMap
+  tempo: false      # Tempo datasource ConfigMap (also gated on tracing.enabled)
+  dashboards: false # rind dashboard ConfigMaps from charts/rind/files/dashboards/*.json
+
+# Probes
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: api
+  failureThreshold: 30
+  periodSeconds: 1
+
 readinessProbe:
   httpGet:
-    path: /health
+    path: /readyz
     port: api
-  initialDelaySeconds: 3
-  periodSeconds: 10
+  initialDelaySeconds: 0
+  periodSeconds: 5
+  failureThreshold: 3
 
 livenessProbe:
-  tcpSocket:
+  httpGet:
+    path: /livez
     port: api
-  initialDelaySeconds: 10
-  periodSeconds: 30
+  initialDelaySeconds: 0
+  periodSeconds: 10
+  failureThreshold: 3

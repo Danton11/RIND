@@ -69,7 +69,9 @@ async fn test_post_record_invalid_ip_rejected_at_parse() {
             "ip": "not-an-ip"
         }))
         .await;
-    assert_eq!(resp.status(), 400);
+    // 422 is axum's default for JSON body that parses syntactically but
+    // fails serde validation (here: Ipv4Addr parse). RFC 9110 §15.5.21.
+    assert_eq!(resp.status(), 422);
 }
 
 #[tokio::test]
@@ -363,14 +365,14 @@ async fn test_post_txt_accepts_multiple_strings() {
 #[tokio::test]
 async fn test_post_record_missing_type_is_rejected() {
     let h = TestHarness::spawn().await;
-    // No "type" field — internally-tagged enum can't deserialize, 400.
+    // No "type" field — internally-tagged enum can't deserialize, 422.
     let resp = h
         .post_record(serde_json::json!({
             "name": "no-type.example.com",
             "ip": "1.2.3.4"
         }))
         .await;
-    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.status(), 422);
 }
 
 // ---------- PUT / update tests for new record types ----------

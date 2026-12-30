@@ -1,0 +1,29 @@
+{{- if .Values.grafanaSidecar.loki }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rind.fullname" . }}-loki-datasource
+  namespace: monitoring
+  labels:
+    grafana_datasource: "1"
+    {{- include "rind.labels" . | nindent 4 }}
+data:
+  loki-datasource.yaml: |
+    apiVersion: 1
+    datasources:
+    - name: Loki
+      type: loki
+      uid: loki
+      url: http://loki-gateway.monitoring.svc.cluster.local
+      access: proxy
+      isDefault: false
+      jsonData:
+        maxLines: 1000
+        # Extract trace_id from RIND's JSON log lines so clicking a log row
+        # in Grafana jumps to the matching Tempo trace.
+        derivedFields:
+          - name: trace_id
+            matcherRegex: '"trace_id":"(\w+)"'
+            url: "$${__value.raw}"
+            datasourceUid: tempo
+{{- end }}

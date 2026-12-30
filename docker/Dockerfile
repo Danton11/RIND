@@ -1,7 +1,7 @@
 # Multi-stage build for optimal image size
 FROM rust:1.88-slim AS builder
 
-# Optional: pass "kubernetes" to build with CRD watcher support
+# Optional: pass "kubernetes" or "kubernetes,otel" for full production features
 ARG FEATURES=""
 
 # Install system dependencies
@@ -22,6 +22,7 @@ RUN mkdir -p src/bin benches tests && \
     echo "pub fn lib() {}" > src/lib.rs && \
     echo "fn main() {}" > src/bin/add_records.rs && \
     echo "fn main() {}" > src/bin/test_runner.rs && \
+    echo "fn main() {}" > src/bin/gen_crd.rs && \
     echo "fn main() {}" > benches/dns_benchmarks.rs && \
     if [ -n "$FEATURES" ]; then cargo build --release --features "$FEATURES"; else cargo build --release; fi && \
     rm -rf src benches
@@ -81,7 +82,7 @@ USER appuser
 # Expose ports
 EXPOSE 12312/udp 8080/tcp 9090/tcp
 
-# Health check
+# Health check (for docker-compose; k8s uses its own probes)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD timeout 5s bash -c '</dev/tcp/localhost/8080' || exit 1
 

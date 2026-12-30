@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # k3d setup script for RIND DNS server.
-# Creates a local k3d cluster, builds the image with kubernetes support,
-# imports it, and applies the kustomize manifests.
+# Creates a local k3d cluster, builds the image with kubernetes+otel support,
+# imports it, and deploys via Helm.
 #
 # Usage:
 #   ./scripts/k3d-setup.sh          # full setup
@@ -34,7 +34,7 @@ check_prerequisites() {
 
     if [ ${#missing[@]} -gt 0 ]; then
         err "Missing required tools: ${missing[*]}"
-        err "Run ./scripts/install-prereqs.sh to install them, then re-run this script."
+        err "Install them before running this script."
         exit 1
     fi
 }
@@ -63,21 +63,16 @@ create_cluster() {
 }
 
 build_image() {
-    # CI builds the image with buildx + remote layer cache before calling
-    # this script, then sets RIND_SKIP_BUILD=1 so we don't rebuild from
-    # scratch inside the workflow.
+    # CI builds the image in an earlier, layer-cached step.
     if [ "${RIND_SKIP_BUILD:-0}" = "1" ]; then
-        log "RIND_SKIP_BUILD=1 — assuming '$IMAGE_NAME' is already in the local docker daemon"
-        if ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
-            err "RIND_SKIP_BUILD=1 but image '$IMAGE_NAME' is not present"
-            exit 1
-        fi
+        log "RIND_SKIP_BUILD=1, using existing image '$IMAGE_NAME'"
         return
     fi
-    log "Building RIND image with kubernetes feature..."
+
+    log "Building RIND image with kubernetes+otel features..."
     docker build \
         -t "$IMAGE_NAME" \
-        --build-arg FEATURES=kubernetes \
+        --build-arg FEATURES=kubernetes,otel \
         -f "$PROJECT_DIR/docker/Dockerfile" \
         "$PROJECT_DIR"
 }
@@ -88,24 +83,28 @@ import_image() {
 }
 
 apply_manifests() {
-    # When the image tag is unchanged but the underlying image content has
-    # been re-imported (e.g. `./k3d-setup.sh build`), `kubectl apply` is a
-    # no-op and pods keep running the old image. Detect that case (deployment
-    # already existed) and force a rollout after apply so updates actually
-    # deploy.
-    local existed=0
-    kubectl get deployment/rind -n rind-system >/dev/null 2>&1 && existed=1
+    # The chart drops Grafana datasource + dashboard ConfigMaps into the
+    # `monitoring` namespace so the kube-prometheus-stack Grafana sidecar
+    # picks them up when (or before) the monitoring stack is installed. Make
+    # sure the namespace exists so helm install doesn't fail in vanilla
+    # clusters that haven't run k8s/monitoring/install.sh yet.
+    kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
-    log "Applying kustomize manifests (k3d overlay)..."
-    kubectl apply -k "$PROJECT_DIR/k8s/overlays/k3d/"
-
-    if [ "$existed" -eq 1 ]; then
-        log "Deployment already existed — forcing rollout to pick up the new image."
-        kubectl rollout restart deployment/rind -n rind-system >/dev/null
+    # The chart only renders its ServiceMonitor when the CRD is present. Install
+    # the bare CRD first so metrics are scraped as soon as the operator arrives.
+    if ! kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
+        log "Installing ServiceMonitor CRD..."
+        kubectl apply --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.75.0/example/prometheus-operator-crd/monitoring.coreos.com_servicemonitors.yaml
     fi
 
-    log "Waiting for deployment rollout..."
-    kubectl rollout status deployment/rind -n rind-system --timeout=120s
+    log "Deploying RIND via Helm..."
+    helm upgrade --install rind "$PROJECT_DIR/charts/rind" \
+        -n rind-system --create-namespace \
+        -f "$PROJECT_DIR/charts/rind/values-k3d.yaml" \
+        --set tracing.enabled=true \
+        --set "tracing.otlpEndpoint=http://tempo.monitoring.svc.cluster.local:4318" \
+        --set metrics.serviceMonitor.enabled=true \
+        --wait --timeout 90s
 }
 
 show_status() {
@@ -121,7 +120,6 @@ show_status() {
     log "=== Access Points ==="
     log "  DNS:         dig @localhost -p 30053 <name>"
     log "  API:         curl http://localhost:30080/records"
-    log "  Metrics:     curl http://localhost:30090/metrics"
     log "  Grafana:     http://localhost:31000  (admin / rind)  [after monitoring install]"
     log "  Prometheus:  http://localhost:31090                   [after monitoring install]"
     echo ""
@@ -154,6 +152,23 @@ case "${1:-setup}" in
         apply_manifests
         show_status
         ;;
+    deploy)
+        build_image
+        import_image
+        apply_manifests
+        # rind is a Deployment by default; persistence.enabled flips it to a
+        # StatefulSet. Detect whichever the chart rendered.
+        kind=$(kubectl get sts,deploy -n rind-system \
+            -l app.kubernetes.io/name=rind -o name 2>/dev/null | head -1)
+        if [ -n "$kind" ]; then
+            log "Restarting $kind to pick up new image..."
+            kubectl rollout restart "$kind" -n rind-system
+            kubectl rollout status "$kind" -n rind-system --timeout=90s
+        else
+            warn "No rind workload found to restart"
+        fi
+        show_status
+        ;;
     teardown|destroy|delete)
         teardown
         ;;
@@ -162,7 +177,7 @@ case "${1:-setup}" in
         ;;
     *)
         err "Unknown command: $1"
-        echo "Usage: $0 [setup|build|teardown|status]"
+        echo "Usage: $0 [setup|build|deploy|teardown|status]"
         exit 1
         ;;
 esac

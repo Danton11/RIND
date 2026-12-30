@@ -17,17 +17,6 @@ Users/CI ──kubectl apply──► K8s API (etcd) ──watch stream──►
 - **Writes** go through `kubectl apply` or the REST API shim (which proxies to K8s API)
 - **Consistency** is eventual (~50-200ms propagation) which matches DNS TTL semantics
 
-## Prerequisites
-
-Install the host tools (`docker`, `kubectl`, `k3d`, `dig`):
-
-```bash
-./scripts/install-prereqs.sh
-```
-
-The script detects pacman / apt / dnf / brew. Re-run safely; already-installed
-tools are skipped. Make sure the docker daemon is running before continuing.
-
 ## Quick Start (k3d)
 
 ```bash
@@ -87,12 +76,13 @@ Supported record types: `A`, `AAAA`, `CNAME`, `PTR`, `NS`, `MX`, `TXT`, `SOA`, `
 | `spec.class` | no | IN | DNS class (IN, CH, HS) |
 | `spec.recordData.type` | yes | — | Record type |
 | `spec.recordData.ip` | A/AAAA | — | IP address |
-| `spec.recordData.target` | CNAME/PTR/NS | — | Target hostname |
+| `spec.recordData.target` | CNAME/PTR/NS/SRV | — | Target hostname |
 | `spec.recordData.preference` | MX | — | MX priority |
 | `spec.recordData.exchange` | MX | — | MX exchange host |
 | `spec.recordData.strings` | TXT | — | TXT string array |
-| `spec.recordData.{mname,rname,serial,refresh,retry,expire,minimum}` | SOA | — | SOA tuple (RFC 1035 §3.3.13) |
-| `spec.recordData.{priority,weight,port,target}` | SRV | — | SRV tuple (RFC 2782) |
+| `spec.recordData.mname`, `rname` | SOA | — | Primary nameserver and contact mailbox |
+| `spec.recordData.serial`, `refresh`, `retry`, `expire`, `minimum` | SOA | — | Zone serial and timers |
+| `spec.recordData.priority`, `weight`, `port` | SRV | — | SRV selection fields and service port |
 
 ### Useful commands
 
@@ -124,26 +114,30 @@ In `kubernetes` mode:
 - REST `POST`/`PUT`/`DELETE` calls create/patch/delete CRD objects via K8s API
 - REST `GET` calls read from local LMDB (fast path)
 - Periodic full resync every 5min as a safety net (configurable via `RIND_RESYNC_INTERVAL_SECS`)
-- `GET /health` returns `503 {"ready": false}` until the watcher's first
-  full sync completes, then `200 {"ready": true}`. The kubelet readiness
-  probe hits this so fresh pods don't take traffic before LMDB is caught
-  up; liveness stays a TCP check on the API port so transient etcd
-  failures don't restart-loop a healthy process.
 
-## Kustomize Structure
+## Helm Chart
 
-Manifests use Kustomize with a shared base and environment-specific overlays:
+The chart at `charts/rind/` is the only deployment path. Environment
+differences live in values files:
 
 ```
+charts/rind/
+├── values.yaml        # Defaults
+├── values-k3d.yaml    # NodePort, 2 replicas, low resources, emptyDir
+├── values-eks.yaml    # NLB, StatefulSet with 10Gi PVCs, HPA, IRSA, ECR image
+├── files/             # Grafana dashboards, DNS canary script
+└── templates/
 k8s/
-├── base/              # Shared: CRD, RBAC, Deployment, Services, ConfigMap
-├── overlays/
-│   ├── k3d/          # NodePort, 1 replica, low resources
-│   └── eks/          # NLB, PVC, HPA, IRSA, ECR image
-└── examples/         # Sample DnsRecord CRDs
+├── examples/          # Sample DnsRecord objects
+└── monitoring/        # Prometheus, Grafana, Loki and Tempo install
 ```
 
-Apply with: `kubectl apply -k k8s/overlays/k3d/` or `kubectl apply -k k8s/overlays/eks/`
+The setup scripts run Helm for you. To install by hand:
+
+```bash
+helm upgrade --install rind charts/rind -n rind-system --create-namespace \
+  -f charts/rind/values-k3d.yaml
+```
 
 ## Storage
 
@@ -158,6 +152,12 @@ The same filesystem restrictions apply:
 
 For k3d: `emptyDir` is fine (pod restart re-syncs from etcd).
 For EKS: EBS-backed PVC provides persistence across restarts (faster startup).
+
+The PVC must be larger than `RIND_LMDB_MAP_SIZE` (1 GiB by default), otherwise
+the volume can fill before LMDB reports its map as full. Volume claim templates
+are immutable: to grow an existing StatefulSet, resize its PVCs, delete it with
+`kubectl delete statefulset rind -n rind-system --cascade=orphan`, then run
+`helm upgrade`.
 
 ## Migrating from Standalone
 
@@ -212,62 +212,9 @@ docker build --build-arg FEATURES=kubernetes -f docker/Dockerfile .
 
 ## RBAC
 
-RIND pods bind a namespaced `Role` with permissions to:
-- Watch/CRUD `dnsrecords.dns.rind.dev` in the namespace they run in
+RIND pods need a `ClusterRole` with permissions to:
+- Watch/CRUD `dnsrecords.dns.rind.dev` resources
 - Update `dnsrecords/status` subresource
 - Create events
 
-See `k8s/base/role.yaml` for the full definition. The role is namespaced
-because every code path uses `Api::namespaced` — making it cluster-wide
-just widens the blast radius if credentials leak.
-
-## Local CI
-
-`./scripts/ci-local.sh` mirrors `.github/workflows/ci.yml` step-for-step
-so you can validate changes before pushing:
-
-```bash
-./scripts/ci-local.sh rust         # fmt + clippy + test, both feature flags
-./scripts/ci-local.sh shellcheck   # bash lint + migrate-to-crd fixture test
-./scripts/ci-local.sh manifests    # helm lint + kubeconform + kustomize render
-./scripts/ci-local.sh smoke        # full k3d cluster smoke
-./scripts/ci-local.sh all          # everything, in CI order
-```
-
-The `smoke` subcommand reuses an existing `rind-dev` cluster if one is
-running; otherwise it brings one up via `k3d-setup.sh`. CI always starts
-cold and uses a buildx layer cache to keep image rebuilds under a minute
-on warm runs.
-
-## Troubleshooting
-
-### `docker pull` times out / TLS handshake timeout to `registry-1.docker.io`
-
-Some networks have broken outbound IPv6 to Docker Hub's registry endpoint.
-Symptom: `auth.docker.io` works but `registry-1.docker.io` hangs. Pin the
-registry to its IPv4 address as a workaround:
-
-```bash
-sudo sh -c 'getent ahostsv4 registry-1.docker.io | head -1 \
-  | awk "{print \$1\" registry-1.docker.io\"}" >> /etc/hosts'
-```
-
-If that's the issue, `docker pull rancher/k3s:v1.31.5-k3s1` will work after.
-
-### Pods stuck `ImagePullBackOff` for sidecar/canary images
-
-The k3d nodes pull external images directly from Docker Hub. If your network
-can't reach it from inside the cluster, only the locally-built `rind:k8s`
-image will start; other images (e.g. `python:3.11-slim` for the canary) will
-fail. Pull them on the host first and import:
-
-```bash
-docker pull python:3.11-slim
-k3d image import python:3.11-slim -c rind-dev
-```
-
-### Watcher exits with `429 storage is (re)initializing`
-
-The K8s API can briefly 429 during pod startup before its etcd is ready. The
-watcher exits with code 1 and the kubelet restarts the pod automatically —
-this should self-heal. If a pod loops, check kube-apiserver logs.
+See `k8s/base/clusterrole.yaml` for the full definition.

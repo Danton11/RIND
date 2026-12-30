@@ -2,7 +2,8 @@
 *.tfstate
 *.tfstate.backup
 .terraform/
-.terraform.lock.hcl
+# Note: .terraform.lock.hcl is intentionally NOT ignored — lock files
+# belong in version control so provider versions stay reproducible.
 
 # Variable files with secrets
 *.auto.tfvars

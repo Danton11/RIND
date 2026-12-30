@@ -39,9 +39,6 @@ dns_records.jsonl
 ehthumbs.db
 Thumbs.db
 
-# Generated deploy overlays (eks-setup.sh creates these at runtime)
-k8s/overlays/eks/.deploy/
-
 # Python cache
 __pycache__/
 

@@ -3,15 +3,20 @@
 ## Building
 
 ```bash
-# Production image (multi-stage, slim)
+# Production image (standalone mode)
 docker build -f docker/Dockerfile -t rind-dns:latest .
 
-# Development image (full toolchain)
+# Production image with Kubernetes support (CRD watcher + K8s API write shim)
+docker build -f docker/Dockerfile -t rind-dns:k8s --build-arg FEATURES=kubernetes .
+
+# Development image (full toolchain, hot-reload)
 docker build -f docker/Dockerfile.dev -t rind-dns:dev .
 
 # Minimal image
 docker build -f docker/Dockerfile.simple -t rind-dns:simple .
 ```
+
+The `FEATURES` build arg controls which Cargo features are compiled in. Without it, you get the standalone binary (~20MB smaller, no kube-rs dependencies).
 
 The production Dockerfile uses a dependency caching layer — only source changes trigger recompilation, not dependency downloads.
 
@@ -72,6 +77,12 @@ curl -s http://127.0.0.1:9090/metrics | grep dns_queries_total
 | `SERVER_ID` | `dns-server-{PID}` | Instance identifier |
 | `RUST_LOG` | `info` | Log level (debug, info, warn, error) |
 | `LOG_FORMAT` | `json` | Log format (json, text) |
+| `DISABLE_FILE_LOGGING` | `false` | Log to stdout instead of files |
+| `RIND_MODE` | `standalone` | Operating mode (`standalone` or `kubernetes`) |
+| `RIND_NAMESPACE` | `rind-system` | K8s namespace to watch (kubernetes mode only) |
+| `RIND_LMDB_PATH` | `./lmdb` | LMDB data directory |
+| `RIND_LMDB_MAP_SIZE` | `1073741824` | LMDB address space in bytes |
+| `RIND_RESYNC_INTERVAL_SECS` | `300` | CRD full-resync interval (kubernetes mode only) |
 
 ## Docker Compose
 

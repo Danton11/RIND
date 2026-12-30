@@ -3,7 +3,7 @@ set -euo pipefail
 
 # EKS setup script for RIND DNS server.
 # Creates an EKS cluster, installs required controllers, pushes the image
-# to ECR, and applies the kustomize manifests.
+# to ECR, and deploys via Helm.
 #
 # Prerequisites:
 #   - aws CLI configured (use AWS_PROFILE or env credentials)
@@ -184,59 +184,21 @@ create_ecr_repo() {
 build_and_push() {
     local ecr_uri
     ecr_uri="$(get_ecr_uri)"
-
-    log "Authenticating Docker to ECR..."
-    aws ecr get-login-password --region "$REGION" | \
-        docker login --username AWS --password-stdin "${ecr_uri%%/*}"
-
-    log "Building RIND image with kubernetes feature..."
-    docker build \
-        -t "${ecr_uri}:latest" \
-        --build-arg FEATURES=kubernetes \
-        -f "$PROJECT_DIR/docker/Dockerfile" \
-        "$PROJECT_DIR"
-
-    log "Pushing image to ECR..."
-    docker push "${ecr_uri}:latest"
-    log "Image pushed: ${ecr_uri}:latest"
+    # Delegate to push-image.sh so build/login/push lives in one place.
+    "$PROJECT_DIR/scripts/push-image.sh" "$ecr_uri"
 }
 
 apply_manifests() {
-    local ecr_uri account_id
+    local ecr_uri
     ecr_uri="$(get_ecr_uri)"
-    account_id="$(get_account_id)"
 
-    # Generate a local kustomization overlay without modifying tracked files.
-    # This creates a temporary overlay that references the EKS overlay and
-    # sets the correct image + service account annotation.
-    local deploy_dir="$PROJECT_DIR/k8s/overlays/eks/.deploy"
-    mkdir -p "$deploy_dir"
-
-    cat > "$deploy_dir/kustomization.yaml" <<EOF
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-resources:
-  - ..
-patches:
-  - target:
-      kind: ServiceAccount
-      name: rind-sa
-    patch: |
-      - op: replace
-        path: /metadata/annotations/eks.amazonaws.com~1role-arn
-        value: "arn:aws:iam::${account_id}:role/rind-irsa-role"
-images:
-  - name: rind
-    newName: ${ecr_uri}
-    newTag: latest
-EOF
-
-    log "Applying kustomize manifests (EKS overlay)..."
-    kubectl apply -k "$deploy_dir"
-    rm -rf "$deploy_dir"
-
-    log "Waiting for deployment rollout..."
-    kubectl rollout status deployment/rind -n rind-system --timeout=120s
+    log "Deploying RIND via Helm..."
+    helm upgrade --install rind "$PROJECT_DIR/charts/rind" \
+        -n rind-system --create-namespace \
+        -f "$PROJECT_DIR/charts/rind/values-eks.yaml" \
+        --set "image.repository=${ecr_uri}" \
+        --set image.tag=latest \
+        --wait --timeout 120s
 }
 
 show_status() {
@@ -317,6 +279,17 @@ case "${1:-setup}" in
         create_ecr_repo
         build_and_push
         apply_manifests
+        # rind is a StatefulSet on EKS (persistence.enabled=true). Detect
+        # dynamically so the deploy step works regardless of values overrides.
+        kind=$(kubectl get sts,deploy -n rind-system \
+            -l app.kubernetes.io/name=rind -o name 2>/dev/null | head -1)
+        if [ -n "$kind" ]; then
+            log "Restarting $kind to pick up new image..."
+            kubectl rollout restart "$kind" -n rind-system
+            kubectl rollout status "$kind" -n rind-system --timeout=120s
+        else
+            warn "No rind workload found to restart"
+        fi
         show_status
         ;;
     teardown|destroy|delete)

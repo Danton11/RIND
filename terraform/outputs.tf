@@ -18,21 +18,12 @@ output "kubeconfig_command" {
   value       = "aws eks update-kubeconfig --name ${var.cluster_name} --region ${var.region}"
 }
 
-output "docker_push_commands" {
-  description = "Commands to build and push the RIND image"
-  value       = <<-EOT
-    aws ecr get-login-password --region ${var.region} | docker login --username AWS --password-stdin ${aws_ecr_repository.rind.repository_url}
-    docker build --build-arg FEATURES=kubernetes -t ${aws_ecr_repository.rind.repository_url}:latest -f docker/Dockerfile .
-    docker push ${aws_ecr_repository.rind.repository_url}:latest
-  EOT
+output "push_image_command" {
+  description = "Command to build and push the RIND image"
+  value       = "./scripts/push-image.sh ${aws_ecr_repository.rind.repository_url}"
 }
 
 output "lb_controller_role_arn" {
   description = "IAM role ARN for the AWS Load Balancer Controller"
   value       = aws_iam_role.lb_controller.arn
-}
-
-output "rind_role_arn" {
-  description = "IAM role ARN for RIND pods (IRSA)"
-  value       = aws_iam_role.rind.arn
 }
