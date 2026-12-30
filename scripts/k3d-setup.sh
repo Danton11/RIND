@@ -63,6 +63,12 @@ create_cluster() {
 }
 
 build_image() {
+    # CI builds the image in an earlier, layer-cached step.
+    if [ "${RIND_SKIP_BUILD:-0}" = "1" ]; then
+        log "RIND_SKIP_BUILD=1, using existing image '$IMAGE_NAME'"
+        return
+    fi
+
     log "Building RIND image with kubernetes+otel features..."
     docker build \
         -t "$IMAGE_NAME" \
@@ -83,6 +89,13 @@ apply_manifests() {
     # sure the namespace exists so helm install doesn't fail in vanilla
     # clusters that haven't run k8s/monitoring/install.sh yet.
     kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+    # The chart only renders its ServiceMonitor when the CRD is present. Install
+    # the bare CRD first so metrics are scraped as soon as the operator arrives.
+    if ! kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
+        log "Installing ServiceMonitor CRD..."
+        kubectl apply --server-side -f https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.75.0/example/prometheus-operator-crd/monitoring.coreos.com_servicemonitors.yaml
+    fi
 
     log "Deploying RIND via Helm..."
     helm upgrade --install rind "$PROJECT_DIR/charts/rind" \

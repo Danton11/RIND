@@ -162,13 +162,21 @@ run_smoke() {
     }
 
     step "dig 9 record types"
+    # Queries are balanced across pods that sync independently, so wait for a
+    # run of matching answers rather than trusting a single one.
     assert_resolves() {
-        local name="$1" qtype="$2" expected="$3" actual
-        actual=$(dig @localhost -p 30053 "$name" "$qtype" +short)
-        if [[ "$actual" != *"$expected"* ]]; then
-            fail "dig $qtype $name: expected '$expected', got '$actual'"
-        fi
-        echo "    $qtype $name → $actual"
+        local name="$1" qtype="$2" expected="$3" actual="" streak=0
+        for _ in $(seq 1 100); do
+            actual=$(dig @localhost -p 30053 "$name" "$qtype" +short +time=1 +tries=1 || true)
+            if [[ "$actual" == *"$expected"* ]]; then
+                streak=$((streak + 1))
+                [ "$streak" -ge 10 ] && { echo "    $qtype $name → $actual"; return; }
+            else
+                streak=0
+                sleep 0.2
+            fi
+        done
+        fail "dig $qtype $name: expected '$expected', got '$actual'"
     }
     assert_resolves www.example.com           A     "10.0.1.50"
     assert_resolves api.example.com           A     "10.0.1.100"
@@ -180,7 +188,7 @@ run_smoke() {
     assert_resolves _sip._tcp.example.com     SRV   "sipserver.example.com"
 
     step "REST CRUD roundtrip + RRset 409"
-    local status id actual rc
+    local status id rc
     status=$(curl -sS -o /tmp/ci-local.post.json -w '%{http_code}' \
         -X POST http://localhost:30080/records \
         -H 'Content-Type: application/json' \
@@ -189,21 +197,16 @@ run_smoke() {
     id=$(jq -r '.data.id' /tmp/ci-local.post.json)
     echo "    POST 201, id=$id"
 
+    # Every pod must have the record first: the conflict check runs against
+    # the receiving pod's local cache.
+    assert_resolves smoke.example.com A "203.0.113.99"
+
     status=$(curl -sS -o /tmp/ci-local.conflict.json -w '%{http_code}' \
         -X POST http://localhost:30080/records \
         -H 'Content-Type: application/json' \
         -d '{"name":"smoke.example.com","type":"CNAME","target":"foo.test"}')
     [ "$status" = "409" ] || { cat /tmp/ci-local.conflict.json >&2; fail "expected 409 on CNAME-over-A, got $status"; }
     echo "    POST 409 on CNAME-over-A (RRset shim)"
-
-    actual=""
-    for _ in $(seq 1 10); do
-        actual=$(dig @localhost -p 30053 smoke.example.com +short)
-        [ "$actual" = "203.0.113.99" ] && break
-        sleep 1
-    done
-    [ "$actual" = "203.0.113.99" ] || fail "dig got '$actual', expected 203.0.113.99"
-    echo "    dig smoke.example.com → 203.0.113.99"
 
     status=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
         "http://localhost:30080/records/$id")
