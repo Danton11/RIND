@@ -57,7 +57,7 @@ autoscaling:
 persistence:
   enabled: false
   storageClass: ""
-  size: 1Gi
+  size: 10Gi  # must exceed the 1 GiB LMDB map size
   accessMode: ReadWriteOnce
 
 # ServiceAccount and RBAC

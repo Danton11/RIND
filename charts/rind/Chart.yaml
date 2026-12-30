@@ -6,6 +6,7 @@ type: application
 # probes moved to /healthz /readyz /livez, grafana sidecar gated on its
 # own values keys (was metrics.serviceMonitor.enabled).
 version: 0.2.0
+appVersion: "0.1.0"
 keywords:
   - dns
   - kubernetes

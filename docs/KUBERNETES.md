@@ -65,7 +65,7 @@ spec:
     ip: "10.0.1.50"
 ```
 
-Supported record types: `A`, `AAAA`, `CNAME`, `PTR`, `NS`, `MX`, `TXT`.
+Supported record types: `A`, `AAAA`, `CNAME`, `PTR`, `NS`, `MX`, `TXT`, `SOA`, `SRV`.
 
 ### Field reference
 
@@ -76,10 +76,13 @@ Supported record types: `A`, `AAAA`, `CNAME`, `PTR`, `NS`, `MX`, `TXT`.
 | `spec.class` | no | IN | DNS class (IN, CH, HS) |
 | `spec.recordData.type` | yes | — | Record type |
 | `spec.recordData.ip` | A/AAAA | — | IP address |
-| `spec.recordData.target` | CNAME/PTR/NS | — | Target hostname |
+| `spec.recordData.target` | CNAME/PTR/NS/SRV | — | Target hostname |
 | `spec.recordData.preference` | MX | — | MX priority |
 | `spec.recordData.exchange` | MX | — | MX exchange host |
 | `spec.recordData.strings` | TXT | — | TXT string array |
+| `spec.recordData.mname`, `rname` | SOA | — | Primary nameserver and contact mailbox |
+| `spec.recordData.serial`, `refresh`, `retry`, `expire`, `minimum` | SOA | — | Zone serial and timers |
+| `spec.recordData.priority`, `weight`, `port` | SRV | — | SRV selection fields and service port |
 
 ### Useful commands
 
@@ -112,20 +115,29 @@ In `kubernetes` mode:
 - REST `GET` calls read from local LMDB (fast path)
 - Periodic full resync every 5min as a safety net (configurable via `RIND_RESYNC_INTERVAL_SECS`)
 
-## Kustomize Structure
+## Helm Chart
 
-Manifests use Kustomize with a shared base and environment-specific overlays:
+The chart at `charts/rind/` is the only deployment path. Environment
+differences live in values files:
 
 ```
+charts/rind/
+├── values.yaml        # Defaults
+├── values-k3d.yaml    # NodePort, 2 replicas, low resources, emptyDir
+├── values-eks.yaml    # NLB, StatefulSet with 10Gi PVCs, HPA, IRSA, ECR image
+├── files/             # Grafana dashboards, DNS canary script
+└── templates/
 k8s/
-├── base/              # Shared: CRD, RBAC, Deployment, Services, ConfigMap
-├── overlays/
-│   ├── k3d/          # NodePort, 1 replica, low resources
-│   └── eks/          # NLB, PVC, HPA, IRSA, ECR image
-└── examples/         # Sample DnsRecord CRDs
+├── examples/          # Sample DnsRecord objects
+└── monitoring/        # Prometheus, Grafana, Loki and Tempo install
 ```
 
-Apply with: `kubectl apply -k k8s/overlays/k3d/` or `kubectl apply -k k8s/overlays/eks/`
+The setup scripts run Helm for you. To install by hand:
+
+```bash
+helm upgrade --install rind charts/rind -n rind-system --create-namespace \
+  -f charts/rind/values-k3d.yaml
+```
 
 ## Storage
 
@@ -140,6 +152,12 @@ The same filesystem restrictions apply:
 
 For k3d: `emptyDir` is fine (pod restart re-syncs from etcd).
 For EKS: EBS-backed PVC provides persistence across restarts (faster startup).
+
+The PVC must be larger than `RIND_LMDB_MAP_SIZE` (1 GiB by default), otherwise
+the volume can fill before LMDB reports its map as full. Volume claim templates
+are immutable: to grow an existing StatefulSet, resize its PVCs, delete it with
+`kubectl delete statefulset rind -n rind-system --cascade=orphan`, then run
+`helm upgrade`.
 
 ## Migrating from Standalone
 

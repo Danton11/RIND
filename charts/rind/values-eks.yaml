@@ -35,7 +35,7 @@ autoscaling:
 persistence:
   enabled: true
   storageClass: gp3
-  size: 1Gi
+  size: 10Gi
 
 serviceAccount:
   create: true

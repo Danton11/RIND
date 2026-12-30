@@ -47,6 +47,9 @@
   `persistentVolumeClaimRetentionPolicy: { whenDeleted: Delete,
   whenScaled: Delete }` — so scale-down doesn't leak EBS volumes.
   Persistence off leaves it as a `Deployment` with `emptyDir`.
+- Persistent volume size raised from 1Gi to 10Gi: 1Gi was below LMDB's
+  default 1 GiB map size. Existing StatefulSets need their PVCs resized and
+  the StatefulSet recreated (`--cascade=orphan`) before `helm upgrade`.
 - gp3 `StorageClass` moved out of the rind chart into terraform
   (`terraform/storageclass.tf`) so Loki, Tempo, and other consumers
   don't depend on the rind chart being installed first.
@@ -59,6 +62,18 @@
   caps, no privilege escalation, RuntimeDefault seccomp). Probe
   `initialDelaySeconds` raised to 30s to cover `pip install requests`
   on container start.
+
+### CRD watcher fixes
+
+- The watcher no longer exits on a kube API error. Previously one failed
+  initial list (e.g. 429 just after the CRD is installed) or one watch error
+  stopped it for good, and the pod kept serving an empty or stale cache.
+- `/readyz` fails in kubernetes mode until the first sync completes.
+- Full syncs remove cached records whose CRD no longer exists, so a delete
+  missed while disconnected is not served forever.
+- `.status.lastSyncedAt` is populated (it was sent as `last_synced_at` and
+  dropped by the API server) and patched once per spec revision.
+- SRV queries are labelled `SRV` in metrics instead of `OTHER`.
 
 ### Graceful shutdown
 

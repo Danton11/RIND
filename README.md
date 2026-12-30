@@ -106,7 +106,7 @@ In kubernetes mode, `POST`/`PUT`/`DELETE` proxy to the K8s API (creates/patches/
 
 ## DnsRecord CRD
 
-Supported record types: `A`, `AAAA`, `CNAME`, `PTR`, `NS`, `MX`, `TXT`.
+Supported record types: `A`, `AAAA`, `CNAME`, `PTR`, `NS`, `MX`, `TXT`, `SOA`, `SRV`.
 
 ```bash
 kubectl get dnsrecords -n rind-system    # or: kubectl get dr
