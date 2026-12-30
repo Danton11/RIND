@@ -44,15 +44,15 @@ pub fn check_liveness() -> HealthResponse {
 /// Readiness check — can this pod serve traffic?
 ///
 /// - **lmdb**: prefix-scan of `record_count()` exercises the read path.
-/// - **watcher_sync**: kubernetes-mode pods stay `warn` until the CRD
-///   watcher's first sync writes a non-zero timestamp; stale syncs
-///   (>3× resync interval) also flip to `warn`. Standalone pods leave
-///   the atomic at 0 forever — treated as `pass` because there's no
-///   watcher to be stale.
+/// - **watcher_sync**: kubernetes-mode pods (`requires_sync`) fail until the
+///   CRD watcher's first sync, so an empty cache never answers NXDOMAIN for
+///   records that exist. Stale syncs (>3x resync interval) are a `warn`.
+///   Standalone pods have no watcher and always pass.
 /// - **ready_flag**: set to false during graceful shutdown to drain LB
 ///   traffic before tearing down listeners.
 pub async fn check_readiness(
     store: &Arc<LmdbStore>,
+    requires_sync: bool,
     last_sync_timestamp: &AtomicI64,
     ready_flag: &AtomicBool,
 ) -> HealthResponse {
@@ -77,19 +77,20 @@ pub async fn check_readiness(
     checks.push(lmdb_check);
 
     // Check 2: Watcher sync. The watcher mirrors its last successful sync
-    // timestamp into the shared AtomicI64 (see instance.rs / watcher.rs);
-    // 0 means "no sync yet" in kubernetes mode, or "standalone" in single-
-    // process mode. We can't distinguish those here, but treating
-    // "long-untouched" as warn covers both: a kubernetes pod will move
-    // off zero on first sync; a standalone pod has no watcher → no
-    // staleness to detect, and standalone /readyz really only cares about
-    // LMDB + ready_flag.
+    // timestamp into the shared AtomicI64; 0 means "no sync yet".
     let last_sync = last_sync_timestamp.load(Ordering::Relaxed);
     let watcher_synced = if last_sync == 0 {
         CheckResult {
             name: "watcher_sync",
-            status: "pass",
-            message: Some("no watcher (standalone) or initial sync pending".to_string()),
+            status: if requires_sync { "fail" } else { "pass" },
+            message: Some(
+                if requires_sync {
+                    "initial sync pending"
+                } else {
+                    "standalone mode (no watcher)"
+                }
+                .to_string(),
+            ),
             duration_ms: 0.0,
         }
     } else {
@@ -156,7 +157,7 @@ mod tests {
         let last_sync = AtomicI64::new(0);
         let ready = AtomicBool::new(true);
 
-        let resp = check_readiness(&store, &last_sync, &ready).await;
+        let resp = check_readiness(&store, false, &last_sync, &ready).await;
         assert_eq!(resp.status, "pass");
         assert!(resp.is_healthy());
 
@@ -172,7 +173,7 @@ mod tests {
         let last_sync = AtomicI64::new(0);
         let ready = AtomicBool::new(false);
 
-        let resp = check_readiness(&store, &last_sync, &ready).await;
+        let resp = check_readiness(&store, false, &last_sync, &ready).await;
         assert_eq!(resp.status, "fail");
         assert!(!resp.is_healthy());
     }
@@ -187,7 +188,7 @@ mod tests {
         let last_sync = AtomicI64::new(stale_ts);
         let ready = AtomicBool::new(true);
 
-        let resp = check_readiness(&store, &last_sync, &ready).await;
+        let resp = check_readiness(&store, true, &last_sync, &ready).await;
         // is_healthy treats warn as healthy → response status pass.
         assert_eq!(resp.status, "pass");
         assert!(resp.is_healthy());
@@ -197,5 +198,20 @@ mod tests {
             .find(|c| c.name == "watcher_sync")
             .unwrap();
         assert_eq!(watcher_check.status, "warn");
+    }
+
+    #[tokio::test]
+    async fn test_readiness_fails_until_first_sync_in_kubernetes_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(LmdbStore::open(dir.path()).unwrap());
+        let last_sync = AtomicI64::new(0);
+        let ready = AtomicBool::new(true);
+
+        let resp = check_readiness(&store, true, &last_sync, &ready).await;
+        assert!(!resp.is_healthy());
+
+        last_sync.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        let resp = check_readiness(&store, true, &last_sync, &ready).await;
+        assert!(resp.is_healthy());
     }
 }

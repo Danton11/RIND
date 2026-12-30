@@ -154,6 +154,7 @@ async fn handle_packet(
                     16 => "TXT",
                     12 => "PTR",
                     6 => "SOA",
+                    33 => "SRV",
                     _ => "OTHER",
                 };
                 (type_str, question.name.clone(), question.qtype)

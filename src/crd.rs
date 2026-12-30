@@ -36,6 +36,7 @@ fn default_class() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct DnsRecordStatus {
     pub synced: bool,
     pub last_synced_at: Option<String>,

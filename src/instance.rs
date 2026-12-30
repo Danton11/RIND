@@ -139,6 +139,7 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
         write_backend,
         ready: Arc::clone(&ready),
         last_sync_timestamp: Arc::clone(&last_sync_timestamp),
+        requires_sync: cfg.mode != RindMode::Standalone,
     };
 
     let app = build_router(app_state);
@@ -182,11 +183,7 @@ pub async fn build_instance(cfg: InstanceConfig) -> Result<Instance, InstanceErr
             .await
             .expect("Failed to register watcher metrics");
 
-        tokio::spawn(async move {
-            if let Err(e) = watcher.run().await {
-                error!("CRD watcher error: {}", e);
-            }
-        });
+        tokio::spawn(async move { watcher.run().await });
         info!(namespace = %namespace, "CRD watcher spawned");
     }
 
@@ -220,11 +217,13 @@ struct AppState {
     write_backend: WriteBackend,
     ready: Arc<std::sync::atomic::AtomicBool>,
     /// Unix timestamp of the watcher's most recent successful full sync, 0
-    /// until the first sync completes. Standalone instances leave this at 0
-    /// (/readyz treats absence-of-watcher as healthy). Kubernetes-mode pods
-    /// have the CRD watcher write this directly so /readyz can read it in
-    /// O(1) instead of scraping the Prometheus text format.
+    /// until the first sync completes. The CRD watcher writes this directly
+    /// so /readyz can read it in O(1) instead of scraping the Prometheus
+    /// text format.
     last_sync_timestamp: Arc<std::sync::atomic::AtomicI64>,
+    /// True in kubernetes mode, where a pod must not take traffic until its
+    /// cache has been filled from the cluster.
+    requires_sync: bool,
 }
 
 #[derive(Clone)]
@@ -267,8 +266,13 @@ async fn liveness_handler() -> impl IntoResponse {
 }
 
 async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let resp =
-        health::check_readiness(&state.store, &state.last_sync_timestamp, &state.ready).await;
+    let resp = health::check_readiness(
+        &state.store,
+        state.requires_sync,
+        &state.last_sync_timestamp,
+        &state.ready,
+    )
+    .await;
     let status = if resp.is_healthy() {
         StatusCode::OK
     } else {
