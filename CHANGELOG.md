@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Query latency histogram
+
+- `dns_query_duration_seconds` now has buckets from 5 µs to 100 ms instead of
+  the Prometheus defaults, which start at 5 ms. Queries take tens of
+  microseconds, so they all fell in the first bucket and the p50 and p95
+  panels showed a constant 2.5 ms and 4.75 ms. Quantiles that span the
+  upgrade mix both bucket layouts until old samples age out of the range.
+
 ### REST framework + health probes (breaking)
 
 - REST API migrated from `warp` to `axum 0.8`. Handlers are cleaner but

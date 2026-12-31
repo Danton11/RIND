@@ -78,6 +78,17 @@ impl LogConfig {
     }
 }
 
+/// Bucket bounds for `dns_query_duration_seconds`, from 5 µs to 100 ms.
+///
+/// The Prometheus defaults start at 5 ms. A query served from LMDB takes tens
+/// of microseconds, so every one landed in that first bucket and
+/// `histogram_quantile` interpolated a constant p50 of 2.5 ms and p95 of
+/// 4.75 ms whatever the real latency was.
+const QUERY_DURATION_BUCKETS: &[f64] = &[
+    0.000_005, 0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005,
+    0.01, 0.025, 0.05, 0.1,
+];
+
 /// DNS-specific metrics collector
 pub struct DnsMetrics {
     // Query metrics
@@ -122,7 +133,8 @@ impl DnsMetrics {
             prometheus::HistogramOpts::new(
                 "dns_query_duration_seconds",
                 "DNS query processing duration in seconds",
-            ),
+            )
+            .buckets(QUERY_DURATION_BUCKETS.to_vec()),
             &["query_type", "instance"],
         )?;
 
@@ -421,6 +433,28 @@ mod tests {
     fn test_dns_metrics_creation() {
         let metrics = DnsMetrics::new();
         assert!(metrics.is_ok());
+    }
+
+    #[test]
+    fn query_duration_buckets_separate_microsecond_latencies() {
+        let metrics = DnsMetrics::new().unwrap();
+        let histogram = metrics.query_duration.with_label_values(&["A", "test"]);
+        for seconds in [0.000_02, 0.000_08, 0.000_4] {
+            histogram.observe(seconds);
+        }
+
+        let families = prometheus::core::Collector::collect(&metrics.query_duration);
+        let buckets = families[0].get_metric()[0].get_histogram().get_bucket();
+        let count_at = |bound: f64| {
+            buckets
+                .iter()
+                .find(|b| b.get_upper_bound() == bound)
+                .unwrap()
+                .get_cumulative_count()
+        };
+        assert_eq!(count_at(0.000_025), 1);
+        assert_eq!(count_at(0.000_1), 2);
+        assert_eq!(count_at(0.000_5), 3);
     }
 
     #[test]
